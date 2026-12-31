@@ -43,7 +43,7 @@ enum SecureStore {
     }
 }
 
-struct Channel: Identifiable, Decodable {
+struct Channel: Identifiable, Decodable, Equatable {
     let id: UInt64
     let parent: UInt64
     let order: UInt64
@@ -52,7 +52,7 @@ struct Channel: Identifiable, Decodable {
     let locked: Bool
     let codec: String
 }
-struct Member: Identifiable, Decodable {
+struct Member: Identifiable, Decodable, Equatable {
     let id: UInt16
     let channel: UInt64
     let name: String
@@ -92,17 +92,37 @@ func orderedChannels(_ channels: [Channel], parent: UInt64) -> [Channel] {
 }
 
 struct ConnectionAddress {
+    private static func parsePort(_ raw: Substring) throws -> Int {
+        guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }),
+            let port = Int(raw), (1...65535).contains(port)
+        else { throw InputError("端口需要在 1–65535 之间") }
+        return port
+    }
+
     static func normalize(_ raw: String) throws -> String {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw InputError("请输入服务器地址") }
         guard !text.contains(where: { $0.isWhitespace }) else { throw InputError("服务器地址不能包含空格") }
         if text.lowercased().hasPrefix("ts3server://") {
-            guard let url = URLComponents(string: text), let host = url.host else {
+            guard let url = URLComponents(string: text), let rawHost = url.host, !rawHost.isEmpty
+            else {
                 throw InputError("无效的 TS3 连接地址")
             }
-            let port = url.port ?? 9987
-            guard (1...65535).contains(port) else { throw InputError("端口需要在 1–65535 之间") }
-            if let explicitPort = url.port {
+            let host =
+                rawHost.hasPrefix("[") && rawHost.hasSuffix("]")
+                ? String(rawHost.dropFirst().dropLast()) : rawHost
+            guard !host.isEmpty else { throw InputError("无效的 TS3 连接地址") }
+            var explicitPort = url.port
+            if explicitPort == nil,
+                let queryPort = url.queryItems?.first(where: { $0.name.lowercased() == "port" })?
+                    .value
+            {
+                explicitPort = try parsePort(Substring(queryPort))
+            }
+            if let explicitPort {
+                guard (1...65535).contains(explicitPort) else {
+                    throw InputError("端口需要在 1–65535 之间")
+                }
                 return host.contains(":") ? "[\(host)]:\(explicitPort)" : "\(host):\(explicitPort)"
             }
             return host.contains(":") ? "[\(host)]:9987" : host
@@ -111,22 +131,24 @@ struct ConnectionAddress {
             throw InputError("请输入域名或 IP，可附带 :端口")
         }
         if text.hasPrefix("[") {
-            guard let close = text.firstIndex(of: "]"), close > text.startIndex else {
+            guard let close = text.firstIndex(of: "]"),
+                close > text.index(after: text.startIndex)
+            else {
                 throw InputError("IPv6 地址格式不正确")
             }
-            let suffix = String(text[text.index(after: close)...])
-            if suffix.isEmpty { return text + ":9987" }
-            guard suffix.hasPrefix(":"), let port = Int(suffix.dropFirst()),
-                (1...65535).contains(port)
-            else { throw InputError("端口需要在 1–65535 之间") }
-            return text
+            let host = text[text.index(after: text.startIndex)..<close]
+            guard host.contains(":") else { throw InputError("IPv6 地址格式不正确") }
+            let suffix = text[text.index(after: close)...]
+            if suffix.isEmpty { return "[\(host)]:9987" }
+            guard suffix.hasPrefix(":") else { throw InputError("端口需要在 1–65535 之间") }
+            let port = try parsePort(suffix.dropFirst())
+            return "[\(host)]:\(port)"
         }
         let parts = text.split(separator: ":", omittingEmptySubsequences: false)
         if parts.count == 2 {
-            guard !parts[0].isEmpty, let port = Int(parts[1]), (1...65535).contains(port) else {
-                throw InputError("端口需要在 1–65535 之间")
-            }
-            return text
+            guard !parts[0].isEmpty else { throw InputError("端口需要在 1–65535 之间") }
+            let port = try parsePort(parts[1])
+            return "\(parts[0]):\(port)"
         }
         if parts.count > 2 { return "[\(text)]:9987" }
         return text

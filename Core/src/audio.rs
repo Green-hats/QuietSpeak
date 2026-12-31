@@ -18,6 +18,14 @@ use tsproto_packets::packets::{AudioData, CodecType, Direction, InAudioBuf, OutA
 pub const FRAME: usize = 960;
 const TEST_TONE_SAMPLES: u32 = 48000 * 4 / 5;
 
+pub fn sanitize_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.5)
+    } else {
+        1.0
+    }
+}
+
 pub struct Audio {
     playback: Option<Stream>,
     capture: Option<Stream>,
@@ -52,6 +60,11 @@ impl Audio {
         let config = device.default_output_config()?;
         let channels = config.channels() as usize;
         let rate = config.sample_rate();
+        if channels == 0 || rate == 0 {
+            return Err(anyhow!(
+                "输出设备参数无效（声道={channels}，采样率={rate}）"
+            ));
+        }
         let handler = self.handler.clone();
         let volume = self.volume.clone();
         let mut render = Renderer::new(handler, volume, self.tone.clone(), channels, rate);
@@ -67,15 +80,45 @@ impl Audio {
                 err,
                 None,
             )?,
+            SampleFormat::F64 => device.build_output_stream(
+                config.config(),
+                move |data: &mut [f64], _| render.fill(data),
+                err,
+                None,
+            )?,
             SampleFormat::I16 => device.build_output_stream(
                 config.config(),
                 move |data: &mut [i16], _| render.fill(data),
                 err,
                 None,
             )?,
+            SampleFormat::I32 => device.build_output_stream(
+                config.config(),
+                move |data: &mut [i32], _| render.fill(data),
+                err,
+                None,
+            )?,
+            SampleFormat::I8 => device.build_output_stream(
+                config.config(),
+                move |data: &mut [i8], _| render.fill(data),
+                err,
+                None,
+            )?,
             SampleFormat::U16 => device.build_output_stream(
                 config.config(),
                 move |data: &mut [u16], _| render.fill(data),
+                err,
+                None,
+            )?,
+            SampleFormat::U32 => device.build_output_stream(
+                config.config(),
+                move |data: &mut [u32], _| render.fill(data),
+                err,
+                None,
+            )?,
+            SampleFormat::U8 => device.build_output_stream(
+                config.config(),
+                move |data: &mut [u8], _| render.fill(data),
                 err,
                 None,
             )?,
@@ -92,17 +135,31 @@ impl Audio {
     }
     pub fn test_output(&mut self, volume: f32) -> Result<()> {
         self.volume
-            .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+            .store(sanitize_volume(volume).to_bits(), Ordering::Relaxed);
         self.start_playback()?;
         self.tone.store(TEST_TONE_SAMPLES, Ordering::Relaxed);
         Ok(())
     }
+    pub fn is_capturing(&self) -> bool {
+        self.capture.is_some() && self.gate.load(Ordering::SeqCst)
+    }
+    pub fn current_codec(&self) -> CodecType {
+        if self.codec.load(Ordering::Relaxed) == 1 {
+            CodecType::OpusMusic
+        } else {
+            CodecType::OpusVoice
+        }
+    }
     pub fn set_capture(&mut self, enabled: bool) -> Result<()> {
-        self.gate.store(false, Ordering::SeqCst);
         if !enabled {
+            self.gate.store(false, Ordering::SeqCst);
             self.capture = None;
             return Ok(());
         }
+        if self.is_capturing() {
+            return Ok(());
+        }
+        self.gate.store(false, Ordering::SeqCst);
         if self.capture.is_none() {
             let device = cpal::default_host()
                 .default_input_device()
@@ -127,15 +184,45 @@ impl Audio {
                     err,
                     None,
                 )?,
+                SampleFormat::F64 => device.build_input_stream(
+                    config.config(),
+                    move |data: &[f64], _| encoder.read(data),
+                    err,
+                    None,
+                )?,
                 SampleFormat::I16 => device.build_input_stream(
                     config.config(),
                     move |data: &[i16], _| encoder.read(data),
                     err,
                     None,
                 )?,
+                SampleFormat::I32 => device.build_input_stream(
+                    config.config(),
+                    move |data: &[i32], _| encoder.read(data),
+                    err,
+                    None,
+                )?,
+                SampleFormat::I8 => device.build_input_stream(
+                    config.config(),
+                    move |data: &[i8], _| encoder.read(data),
+                    err,
+                    None,
+                )?,
                 SampleFormat::U16 => device.build_input_stream(
                     config.config(),
                     move |data: &[u16], _| encoder.read(data),
+                    err,
+                    None,
+                )?,
+                SampleFormat::U32 => device.build_input_stream(
+                    config.config(),
+                    move |data: &[u32], _| encoder.read(data),
+                    err,
+                    None,
+                )?,
+                SampleFormat::U8 => device.build_input_stream(
+                    config.config(),
+                    move |data: &[u8], _| encoder.read(data),
                     err,
                     None,
                 )?,
@@ -219,6 +306,9 @@ impl Capture {
         channels: usize,
         rate: u32,
     ) -> Result<Self> {
+        if channels == 0 || rate == 0 {
+            return Err(anyhow!("麦克风参数无效（声道={channels}，采样率={rate}）"));
+        }
         Ok(Self {
             encoder: Encoder::new(
                 audiopus::SampleRate::Hz48000,
@@ -591,5 +681,22 @@ mod tests {
         gate.store(true, Ordering::SeqCst);
         c.read(&vec![0.1f32; 400]);
         assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn sanitize_volume_clamps_and_handles_non_finite() {
+        assert_eq!(sanitize_volume(-0.5), 0.0);
+        assert_eq!(sanitize_volume(0.75), 0.75);
+        assert_eq!(sanitize_volume(3.0), 1.5);
+        assert_eq!(sanitize_volume(f32::NAN), 1.0);
+        assert_eq!(sanitize_volume(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_volume(f32::NEG_INFINITY), 1.0);
+    }
+    #[test]
+    fn capture_rejects_zero_channels_or_sample_rate() {
+        let (tx, _rx) = mpsc::channel(1);
+        let gate = Arc::new(AtomicBool::new(false));
+        let codec = Arc::new(AtomicU8::new(0));
+        assert!(Capture::new(tx.clone(), gate.clone(), codec.clone(), 0, 48000).is_err());
+        assert!(Capture::new(tx, gate, codec, 1, 0).is_err());
     }
 }

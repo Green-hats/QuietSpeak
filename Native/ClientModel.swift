@@ -70,12 +70,14 @@ enum TalkMode: String, CaseIterable, Identifiable {
         selectedBookmark = bookmarks.first?.id
         coreInitialize()
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.poll() }
+            MainActor.assumeIsolated { self?.poll() }
         }
+        timer?.tolerance = 0.015
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
             [weak self] event in
             MainActor.assumeIsolated {
-                self?.setHolding(event.modifierFlags.contains(.option))
+                let modifiers = event.modifierFlags.intersection([.option, .command, .control])
+                self?.setHolding(modifiers == .option)
             }
             return event
         }
@@ -118,9 +120,10 @@ enum TalkMode: String, CaseIterable, Identifiable {
         guard !nickname.isEmpty, nickname.count <= 30, nickname.utf8.count <= 64 else {
             throw InputError("昵称需要为 1–30 个字符，且不超过 64 字节")
         }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let item = ServerBookmark(
             id: id ?? UUID(),
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? address : name,
+            name: trimmedName.isEmpty ? address : trimmedName,
             address: address, nickname: nickname)
         if let index = bookmarks.firstIndex(where: { $0.id == item.id }) {
             bookmarks[index] = item
@@ -148,14 +151,18 @@ enum TalkMode: String, CaseIterable, Identifiable {
             members = []
             messages = []
             speaking = []
+            speakerTimes = [:]
+            ownID = 0
             currentChannel = 0
             selectedChannel = nil
             microphoneEnabled = false
             holding = false
             deafened = false
+            canSendAudio = false
             audioWarning = nil
             error = nil
             welcomed = false
+            followJoinedChannel = true
             lastAudio = nil
             status = .connecting
             statusDetail = "正在连接 \(item.address)…"
@@ -176,10 +183,14 @@ enum TalkMode: String, CaseIterable, Identifiable {
         send(["op": "disconnect"])
         statusDetail = "正在断开连接…"
     }
-    func joinSelected(password: String = "") {
-        guard connected, let selectedChannel, selectedChannel != currentChannel else { return }
+    func join(channel id: UInt64, password: String = "") {
+        guard connected, id != currentChannel else { return }
         followJoinedChannel = true
-        send(["op": "join", "channel": selectedChannel, "password": password])
+        send(["op": "join", "channel": id, "password": password])
+    }
+    func joinSelected(password: String = "") {
+        guard let selectedChannel else { return }
+        join(channel: selectedChannel, password: password)
     }
     func sendChat(_ text: String) {
         guard canChat else { return }
@@ -274,15 +285,22 @@ enum TalkMode: String, CaseIterable, Identifiable {
     }
     private func poll() {
         let pointer = corePoll()
-        let data = Data(String(cString: pointer).utf8)
-        coreFree(pointer)
-        if let events = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            for event in events { accept(event) }
+        let isEmpty = pointer[0] == 91 && pointer[1] == 93 && pointer[2] == 0
+        if isEmpty {
+            coreFree(pointer)
+        } else {
+            let data = Data(String(cString: pointer).utf8)
+            coreFree(pointer)
+            if let events = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                for event in events { accept(event) }
+            }
         }
-        let now = Date()
-        speakerTimes = speakerTimes.filter { now.timeIntervalSince($0.value) < 0.45 }
-        let active = Set(speakerTimes.keys)
-        if active != speaking { speaking = active }
+        if !speakerTimes.isEmpty {
+            let now = Date()
+            speakerTimes = speakerTimes.filter { now.timeIntervalSince($0.value) < 0.45 }
+            let active = Set(speakerTimes.keys)
+            if active != speaking { speaking = active }
+        }
     }
     private func accept(_ event: [String: Any]) {
         switch event["type"] as? String {
@@ -301,6 +319,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
             statusDetail = "连接中断，正在尝试重连…"
             microphoneEnabled = false
             holding = false
+            canSendAudio = false
             lastAudio = nil
             members = []
             channels = []
@@ -324,11 +343,11 @@ enum TalkMode: String, CaseIterable, Identifiable {
                 let s = try? JSONDecoder().decode(Snapshot.self, from: data)
             else { return }
             let changed = currentChannel != s.currentChannel
-            serverName = s.server
-            ownID = s.own
-            currentChannel = s.currentChannel
-            channels = s.channels
-            members = s.clients
+            if serverName != s.server { serverName = s.server }
+            if ownID != s.own { ownID = s.own }
+            if changed { currentChannel = s.currentChannel }
+            if channels != s.channels { channels = s.channels }
+            if members != s.clients { members = s.clients }
             if changed {
                 // Moving channels resets a held key and active capture.
                 holding = false
@@ -340,7 +359,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
             if selectedChannel == nil || followJoinedChannel && changed
                 || !channels.contains(where: { $0.id == selectedChannel })
             {
-                selectedChannel = currentChannel
+                if selectedChannel != currentChannel { selectedChannel = currentChannel }
                 followJoinedChannel = false
             }
             if !welcomed {
@@ -362,10 +381,15 @@ enum TalkMode: String, CaseIterable, Identifiable {
                     scope: event["scope"] as? String ?? "channel",
                     outgoing: event["outgoing"] as? Bool ?? false))
             if messages.count > 500 { messages.removeFirst(messages.count - 500) }
-        case "talkPermission": canSendAudio = event["allowed"] as? Bool ?? false
+        case "talkPermission":
+            let allowed = event["allowed"] as? Bool ?? false
+            if canSendAudio != allowed { canSendAudio = allowed }
         case "speaking":
             if let id = (event["client"] as? NSNumber)?.uint16Value { speakerTimes[id] = Date() }
-        case "status": statusDetail = event["message"] as? String ?? statusDetail
+        case "status":
+            if let message = event["message"] as? String, statusDetail != message {
+                statusDetail = message
+            }
         case "audioError":
             audioWarning = event["message"] as? String
             if event["capture"] as? Bool == true {
@@ -373,7 +397,9 @@ enum TalkMode: String, CaseIterable, Identifiable {
                 holding = false
                 updateAudio()
             }
-        case "audioDevice": outputDevice = event["name"] as? String ?? "系统默认输出设备"
+        case "audioDevice":
+            let deviceName = event["name"] as? String ?? "系统默认输出设备"
+            if outputDevice != deviceName { outputDevice = deviceName }
         case "error", "fatal": error = event["message"] as? String ?? "发生未知错误"
         default: break
         }

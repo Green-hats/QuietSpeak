@@ -2,28 +2,63 @@ import AppKit
 import SwiftUI
 
 struct MainView: View {
-    @EnvironmentObject private var client: ClientModel
-    @State private var editing: ServerBookmark?
-    @State private var adding = false
-    @State private var lockedChannel: Channel?
-    @State private var channelPassword = ""
-    @AppStorage("nativeServerSidebarVisible") private var showServers = true
-    @AppStorage("nativeChannelSidebarVisible") private var showChannels = true
-    @State private var chatDraft = ""
+    @State private var columnVisibility: NavigationSplitViewVisibility
+
+    init() {
+        switch UserDefaults.standard.string(forKey: "nativeSplitColumnState") {
+        case "doubleColumn":
+            _columnVisibility = State(initialValue: .doubleColumn)
+        case "detailOnly":
+            _columnVisibility = State(initialValue: .detailOnly)
+        default:
+            _columnVisibility = State(initialValue: .all)
+        }
+    }
+
     var body: some View {
-        navigation.navigationSplitViewStyle(.balanced)
-            .focusedSceneValue(\.channelSidebarVisibility, $showChannels)
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            ServersSidebarView()
+                .navigationSplitViewColumnWidth(min: 170, ideal: 210, max: 280)
+        } content: {
+            ChannelListView()
+                .navigationSplitViewColumnWidth(min: 190, ideal: 240, max: 320)
+        } detail: {
+            DetailWorkspaceView()
+                .navigationSplitViewColumnWidth(min: 380, ideal: 640)
+        }
+        .navigationSplitViewStyle(.balanced)
+        .onChange(of: columnVisibility) { _, next in
+            let encoded: String
+            switch next {
+            case .doubleColumn: encoded = "doubleColumn"
+            case .detailOnly: encoded = "detailOnly"
+            default: encoded = "all"
+            }
+            UserDefaults.standard.set(encoded, forKey: "nativeSplitColumnState")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .quietSpeakToggleChannels)) { _ in
+            withAnimation {
+                columnVisibility = columnVisibility == .detailOnly ? .doubleColumn : .detailOnly
+            }
+        }
+        .background {
+            AppSheetsAndAlertsHost()
+        }
+    }
+}
+
+private struct AppSheetsAndAlertsHost: View {
+    @EnvironmentObject private var client: ClientModel
+
+    var body: some View {
+        Color.clear
             .sheet(isPresented: $client.showConnection) {
-                ConnectionSheet(bookmark: client.selectedServer, isNew: false).environmentObject(
-                    client)
+                ConnectionSheet(bookmark: client.selectedServer, isNew: false)
+                    .environmentObject(client)
             }
-            .sheet(isPresented: $adding) {
-                ConnectionSheet(bookmark: nil, isNew: true).environmentObject(client)
+            .sheet(isPresented: $client.showSettings) {
+                SettingsSheet().environmentObject(client)
             }
-            .sheet(item: $editing) { item in
-                ConnectionSheet(bookmark: item, isNew: false).environmentObject(client)
-            }
-            .sheet(isPresented: $client.showSettings) { SettingsSheet().environmentObject(client) }
             .alert(
                 "无法完成操作",
                 isPresented: Binding(
@@ -33,110 +68,36 @@ struct MainView: View {
             } message: {
                 Text(client.error ?? "")
             }
-            .alert(
-                "频道密码",
-                isPresented: Binding(
-                    get: { lockedChannel != nil },
-                    set: {
-                        if !$0 {
-                            lockedChannel = nil
-                            channelPassword = ""
-                        }
-                    })
-            ) {
-                SecureField("请输入频道密码", text: $channelPassword)
-                Button("加入") {
-                    client.joinSelected(password: channelPassword)
-                    lockedChannel = nil
-                    channelPassword = ""
-                }
-                Button("取消", role: .cancel) {
-                    lockedChannel = nil
-                    channelPassword = ""
-                }
-            } message: {
-                Text("加入 \(lockedChannel?.name ?? "")")
-            }
     }
-    private var columnVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding(
-            get: { showServers ? .all : .detailOnly },
-            set: { visibility in
-                if visibility == .all || visibility == .doubleColumn {
-                    showServers = true
-                } else if visibility == .detailOnly {
-                    showServers = false
-                }
-            })
-    }
-    private var navigation: some View {
-        NavigationSplitView(columnVisibility: columnVisibility) {
-            servers
-        } detail: {
-            VStack(spacing: 0) {
-                Group {
-                    if showChannels {
-                        HSplitView {
-                            channelList.frame(minWidth: 210, idealWidth: 260, maxWidth: 380)
-                            detail.layoutPriority(1)
-                        }
-                    } else {
-                        detail
-                    }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                voiceBar.padding(.horizontal, 12).padding(.vertical, 10)
-            }
-            .frame(minWidth: showChannels ? 584 : 540)
-            .navigationTitle(client.connected ? client.serverName : "轻语")
-            .navigationSubtitle(
-                client.connected ? "\(client.channels.count) 个频道 · \(client.members.count) 位成员" : ""
-            )
-        }
-    }
-    private var detail: some View {
-        conversation
-            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Palette.canvas)
-            .navigationTitle(client.selected?.name ?? "轻语")
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if let channel = client.selected, client.connected,
-                        channel.id != client.currentChannel
-                    {
-                        Button("加入频道", systemImage: "arrow.right.circle") { join(channel) }
-                            .help("加入选中的频道")
-                    }
-                    Button(
-                        client.busy ? "断开" : "连接",
-                        systemImage: client.busy ? "xmark.circle" : "network"
-                    ) {
-                        if client.busy { client.disconnect() } else { client.showConnection = true }
-                    }
-                    .labelStyle(.titleAndIcon).font(.system(size: 15))
-                    .help(client.busy ? "断开连接" : "连接服务器 ⌘K")
-                    Button("语音设置", systemImage: "slider.horizontal.3") {
-                        client.showSettings = true
-                    }
-                    .labelStyle(.iconOnly).font(.system(size: 18)).help("语音设置 ⌘,")
-                }
-            }
-    }
-    private var servers: some View {
+}
+
+private struct ServersSidebarView: View {
+    @EnvironmentObject private var client: ClientModel
+    @State private var editing: ServerBookmark?
+    @State private var adding = false
+
+    var body: some View {
         List(selection: $client.selectedBookmark) {
             ForEach(client.bookmarks) { item in
                 HStack(spacing: 10) {
-                    Image(systemName: "server.rack").foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 3) {
+                    Image(systemName: "server.rack")
+                        .foregroundStyle(
+                            client.activeBookmark == item.id && client.connected
+                                ? Palette.brand : Color.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(item.name).lineLimit(1)
                         Text(client.activeBookmark == item.id ? client.status.label : item.address)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 0)
                     if client.activeBookmark == item.id, client.connected {
-                        Circle().fill(Palette.speaking).frame(width: 5, height: 5)
+                        Circle().fill(Palette.speaking).frame(width: 6, height: 6)
                     }
                 }
-                .padding(.vertical, 4).tag(item.id)
+                .padding(.vertical, 3)
+                .tag(item.id)
                 .onTapGesture(count: 2) {
                     if !client.busy {
                         client.selectedBookmark = item.id
@@ -155,31 +116,32 @@ struct MainView: View {
         }
         .listStyle(.sidebar)
         .navigationTitle("服务器")
-        .navigationSplitViewColumnWidth(min: 170, ideal: 210, max: 300)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            Button("添加服务器", systemImage: "plus") { adding = true }
-                .buttonStyle(.borderless).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            Button {
+                adding = true
+            } label: {
+                Label("添加服务器", systemImage: "plus")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+        }
+        .sheet(isPresented: $adding) {
+            ConnectionSheet(bookmark: nil, isNew: true).environmentObject(client)
+        }
+        .sheet(item: $editing) { item in
+            ConnectionSheet(bookmark: item, isNew: false).environmentObject(client)
         }
     }
-    private var channelList: some View {
-        List(selection: $client.selectedChannel) {
-            ForEach(flatChannels, id: \.channel.id) { row in
-                channelRow(row.channel, depth: row.depth).tag(row.channel.id)
-            }
-        }
-        .listStyle(.inset)
-        .overlay {
-            if client.channels.isEmpty {
-                VStack(spacing: 10) {
-                    if client.busy { ProgressView().controlSize(.small) }
-                    Text(client.busy ? "正在加载…" : "暂无频道")
-                        .font(.callout).foregroundStyle(.tertiary)
-                }.allowsHitTesting(false)
-            }
-        }
+}
 
-    }
+private struct ChannelListView: View {
+    @EnvironmentObject private var client: ClientModel
+    @State private var lockedChannel: Channel?
+    @State private var channelPassword = ""
+
     private var flatChannels: [(channel: Channel, depth: Int)] {
         var output: [(channel: Channel, depth: Int)] = []
         var seen: Set<UInt64> = []
@@ -196,20 +158,117 @@ struct MainView: View {
         }
         return output
     }
-    private func channelRow(_ channel: Channel, depth: Int) -> some View {
+
+    private var memberCounts: [UInt64: Int] {
+        var counts: [UInt64: Int] = [:]
+        counts.reserveCapacity(client.members.count)
+        for member in client.members {
+            counts[member.channel, default: 0] += 1
+        }
+        return counts
+    }
+
+    var body: some View {
+        let rows = flatChannels
+        let counts = memberCounts
+        List(selection: $client.selectedChannel) {
+            if client.connected {
+                Section {
+                    ForEach(rows, id: \.channel.id) { row in
+                        channelRow(
+                            row.channel, depth: row.depth, count: counts[row.channel.id] ?? 0
+                        )
+                        .tag(row.channel.id)
+                    }
+                } header: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(client.serverName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text("\(client.channels.count) 个频道 · \(client.members.count) 位成员")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .textCase(nil)
+                    .padding(.bottom, 4)
+                }
+            } else {
+                ForEach(rows, id: \.channel.id) { row in
+                    channelRow(row.channel, depth: row.depth, count: counts[row.channel.id] ?? 0)
+                        .tag(row.channel.id)
+                }
+            }
+        }
+        .listStyle(.inset)
+        .navigationTitle("频道")
+        .overlay {
+            if client.channels.isEmpty {
+                VStack(spacing: 10) {
+                    if client.busy { ProgressView().controlSize(.small) }
+                    Text(client.busy ? "正在加载…" : "暂无频道")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .alert(
+            "频道密码",
+            isPresented: Binding(
+                get: { lockedChannel != nil },
+                set: {
+                    if !$0 {
+                        lockedChannel = nil
+                        channelPassword = ""
+                    }
+                })
+        ) {
+            SecureField("请输入频道密码", text: $channelPassword)
+            Button("加入") {
+                if let target = lockedChannel {
+                    client.join(channel: target.id, password: channelPassword)
+                }
+                lockedChannel = nil
+                channelPassword = ""
+            }
+            Button("取消", role: .cancel) {
+                lockedChannel = nil
+                channelPassword = ""
+            }
+        } message: {
+            Text("加入 \(lockedChannel?.name ?? "")")
+        }
+    }
+
+    private func channelRow(_ channel: Channel, depth: Int, count: Int) -> some View {
         let joined = client.currentChannel == channel.id
-        let count = client.members.filter { $0.channel == channel.id }.count
         return HStack(spacing: 8) {
             Image(systemName: joined ? "waveform" : "number")
                 .foregroundStyle(joined ? Palette.brand : Color.secondary)
-            Text(channel.name).lineLimit(1)
-            Spacer(minLength: 2)
+                .symbolEffect(.variableColor.iterative, isActive: joined && client.transmitting)
+            Text(channel.name)
+                .fontWeight(joined ? .medium : .regular)
+                .lineLimit(1)
+            Spacer(minLength: 4)
             if channel.locked {
-                Image(systemName: "lock.fill").font(.caption2).foregroundStyle(.tertiary)
+                Image(systemName: "lock.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
-            if count > 0 { Text("\(count)").font(.caption).foregroundStyle(.secondary) }
+            if count > 0 {
+                Text("\(count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.6), in: Capsule())
+            }
         }
-        .padding(.leading, CGFloat(min(depth, 4)) * 12).padding(.vertical, 5)
+        .padding(.leading, CGFloat(min(depth, 4)) * 12)
+        .padding(.vertical, 4)
         .listRowSeparator(.hidden)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
@@ -223,137 +282,314 @@ struct MainView: View {
             }.disabled(!client.connected || joined)
         }
     }
+
     private func join(_ channel: Channel) {
         if channel.id == client.currentChannel { return }
-        if channel.locked { lockedChannel = channel } else { client.joinSelected() }
+        if channel.locked { lockedChannel = channel } else { client.join(channel: channel.id) }
     }
+}
+
+private struct DetailWorkspaceView: View {
+    @EnvironmentObject private var client: ClientModel
+    @State private var chatDraft = ""
+    @State private var lockedChannel: Channel?
+    @State private var channelPassword = ""
+
+    var body: some View {
+        conversation
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Palette.canvas)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VoiceDockView()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 12)
+            }
+            .navigationTitle(client.connected ? (client.selected?.name ?? "轻语") : "轻语")
+            .navigationSubtitle(
+                client.connected
+                    ? "\(client.serverName) · \(client.channels.count) 个频道 · \(client.members.count) 位成员"
+                    : ""
+            )
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let channel = client.selected, client.connected,
+                        channel.id != client.currentChannel
+                    {
+                        Button("加入频道", systemImage: "arrow.right.circle") { join(channel) }
+                            .help("加入选中的频道")
+                    }
+                    Button {
+                        if client.busy { client.disconnect() } else { client.showConnection = true }
+                    } label: {
+                        Label(
+                            client.busy ? "断开" : "连接",
+                            systemImage: client.busy ? "xmark.circle" : "network")
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .help(client.busy ? "断开连接" : "连接服务器 ⌘K")
+                }
+                #if compiler(>=6.2)
+                    if #available(macOS 26.0, *) {
+                        ToolbarSpacer(.fixed)
+                    }
+                #endif
+                ToolbarItem(placement: .primaryAction) {
+                    Button("语音设置", systemImage: "slider.horizontal.3") {
+                        client.showSettings = true
+                    }
+                    .help("语音设置 ⌘,")
+                }
+            }
+            .alert(
+                "频道密码",
+                isPresented: Binding(
+                    get: { lockedChannel != nil },
+                    set: {
+                        if !$0 {
+                            lockedChannel = nil
+                            channelPassword = ""
+                        }
+                    })
+            ) {
+                SecureField("请输入频道密码", text: $channelPassword)
+                Button("加入") {
+                    if let target = lockedChannel {
+                        client.join(channel: target.id, password: channelPassword)
+                    }
+                    lockedChannel = nil
+                    channelPassword = ""
+                }
+                Button("取消", role: .cancel) {
+                    lockedChannel = nil
+                    channelPassword = ""
+                }
+            } message: {
+                Text("加入 \(lockedChannel?.name ?? "")")
+            }
+    }
+
+    private func join(_ channel: Channel) {
+        if channel.id == client.currentChannel { return }
+        if channel.locked { lockedChannel = channel } else { client.join(channel: channel.id) }
+    }
+
     @ViewBuilder private var conversation: some View {
         if client.connected, let channel = client.selected {
             VStack(spacing: 0) {
-                Text(channel.name).font(.title2.weight(.semibold))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
-                if let topic = channel.topic, !topic.isEmpty {
-                    Text(topic).font(.callout).foregroundStyle(.secondary)
-                        .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 22).padding(.top, 12)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(channel.name)
+                        .font(.title2.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let topic = channel.topic, !topic.isEmpty {
+                        Text(topic)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .padding(.bottom, client.visibleMembers.isEmpty ? 12 : 10)
+
                 if !client.visibleMembers.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(client.visibleMembers) { member in
                                 MemberPill(
-                                    member: member, isOwn: member.id == client.ownID,
+                                    member: member,
+                                    isOwn: member.id == client.ownID,
                                     speaking: client.speaking.contains(member.id)
                                         || member.id == client.ownID && client.transmitting)
                             }
-                        }.padding(.horizontal, 22).padding(.bottom, 16)
+                        }
+                        .padding(.horizontal, 22)
+                        .padding(.bottom, 14)
                     }
                 }
                 Divider().padding(.horizontal, 22)
-                ChatPane(draft: $chatDraft).environmentObject(client)
+                ChatPane(draft: $chatDraft)
             }
         } else {
             VStack(spacing: 16) {
-                Image(nsImage: QuietSpeakIcon.homepage).renderingMode(.template)
+                Image(nsImage: QuietSpeakIcon.homepage)
+                    .renderingMode(.template)
                     .frame(width: 56, height: 56)
-                    .foregroundStyle(Palette.brand).accessibilityHidden(true)
-                Text("轻语").font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(Palette.brand)
+                    .accessibilityHidden(true)
+                Text("轻语")
+                    .font(.title2.weight(.semibold))
                 if client.busy {
-                    Text(client.statusDetail).font(.system(size: 12)).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center).frame(maxWidth: 360)
+                    Text(client.statusDetail)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
                     ProgressView().controlSize(.small)
                 } else {
+                    Text("选择一个收藏服务器，或新建连接开始语音交流")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     Button("连接服务器…") { client.showConnection = true }
-                        .buttonStyle(.borderedProminent).controlSize(.regular)
+                        .glassActionButton(prominent: true)
+                        .controlSize(.large)
                 }
-            }.padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(32)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
-    private var voiceBar: some View {
-        VStack(spacing: 0) {
-            if let warning = client.audioWarning {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    Text(warning).font(.system(size: 11)).foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        client.audioWarning = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                    }.buttonStyle(.plain)
-                }.padding(.horizontal, 18).padding(.vertical, 8).background(
-                    Color.orange.opacity(0.06))
-            }
-            ViewThatFits(in: .horizontal) {
-                voiceControls(compact: false)
-                voiceControls(compact: true)
-            }
-        }.modifier(VoicePanelMaterial())
-    }
-    private func voiceControls(compact: Bool) -> some View {
-        HStack(spacing: compact ? 8 : 12) {
-            if !compact {
-                Image(systemName: "person.crop.circle").font(.system(size: 24))
-                    .foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(
-                    client.members.first(where: { $0.id == client.ownID })?.name ?? client
-                        .selectedServer?.nickname ?? "你"
-                )
-                .font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                if let channel = client.joined {
-                    Text(channel.name).font(.system(size: 10)).foregroundStyle(.secondary)
-                        .lineLimit(1)
+}
+
+private struct VoiceDockView: View {
+    @EnvironmentObject private var client: ClientModel
+    @Namespace private var voiceGlassNamespace
+
+    var body: some View {
+        GlassDockContainer(spacing: 10) {
+            VStack(spacing: 8) {
+                if let warning = client.audioWarning {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) { client.audioWarning = nil }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭提示")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .warningGlassSurface()
+                    .morphingGlassID("audioWarning", in: voiceGlassNamespace)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
-            }.frame(width: compact ? 80 : 120, alignment: .leading)
-            Divider().frame(height: 28)
-            voiceButton(
-                client.microphoneEnabled ? "mic.fill" : "mic.slash.fill",
-                label: client.microphoneEnabled ? "关闭麦克风" : "开启麦克风",
-                active: client.microphoneEnabled
-            ) { client.toggleMicrophone() }
-            voiceButton(
-                client.deafened ? "speaker.slash.fill" : "headphones",
-                label: client.deafened ? "恢复耳机" : "耳机静音", active: client.deafened
-            ) { client.toggleDeafen() }
-            Spacer(minLength: 16)
-            Picker("说话方式", selection: $client.talkMode) {
-                ForEach(TalkMode.allCases) { Text($0.rawValue).tag($0) }
+
+                // Keep the Liquid Glass capsules compact and centered so sidebar
+                // open/close animations translate rather than reallocating glass surfaces.
+                HStack(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 22))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(
+                                client.transmitting ? Palette.speaking : Color.secondary)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(
+                                client.members.first(where: { $0.id == client.ownID })?.name
+                                    ?? client.selectedServer?.nickname ?? "你"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            if let channel = client.joined {
+                                Text(channel.name)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(minWidth: 56, maxWidth: 112, alignment: .leading)
+
+                        Divider().frame(height: 24)
+
+                        voiceToggleButton(
+                            client.microphoneEnabled ? "mic.fill" : "mic.slash.fill",
+                            label: client.microphoneEnabled ? "关闭麦克风" : "开启麦克风",
+                            active: client.microphoneEnabled,
+                            activeColor: Palette.brand
+                        ) { client.toggleMicrophone() }
+
+                        voiceToggleButton(
+                            client.deafened ? "speaker.slash.fill" : "headphones",
+                            label: client.deafened ? "恢复耳机" : "耳机静音",
+                            active: client.deafened,
+                            activeColor: .orange
+                        ) { client.toggleDeafen() }
+
+                        Picker("说话方式", selection: $client.talkMode) {
+                            ForEach(TalkMode.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 96)
+                        .disabled(!client.connected)
+                        .onChange(of: client.talkMode) {
+                            client.holding = false
+                            client.updateAudio()
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 50)
+                    .voiceDockSurface()
+
+                    if client.talkMode == .pushToTalk {
+                        HoldToTalk(
+                            enabled: client.connected && client.microphoneEnabled
+                                && !client.deafened,
+                            active: client.transmitting,
+                            onHold: client.setHolding
+                        )
+                        .morphingGlassID("voiceActionPill", in: voiceGlassNamespace)
+                        .help("按住按钮或 ⌥ Option 说话；键盘快捷键仅在轻语位于前台时生效")
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: client.transmitting ? "waveform" : "mic.slash")
+                                .symbolEffect(
+                                    .variableColor.iterative, isActive: client.transmitting)
+                            Text(
+                                client.microphoneRequested
+                                    ? (client.canSendAudio ? "正在说话" : "等待话语权限") : "麦克风已关闭"
+                            )
+                            .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(client.transmitting ? Palette.speaking : Color.secondary)
+                        .padding(.horizontal, 16)
+                        .frame(minWidth: 120)
+                        .frame(height: 50)
+                        .interactiveGlassCapsule(
+                            tint: client.transmitting ? Palette.speaking.opacity(0.28) : nil,
+                            interactive: false
+                        )
+                        .morphingGlassID("voiceActionPill", in: voiceGlassNamespace)
+                    }
+                }
             }
-            .labelsHidden().frame(width: compact ? 100 : 110).disabled(!client.connected)
-            .onChange(of: client.talkMode) {
-                client.holding = false
-                client.updateAudio()
-            }
-            if client.talkMode == .pushToTalk {
-                HoldToTalk(
-                    enabled: client.connected && client.microphoneEnabled && !client.deafened,
-                    active: client.transmitting, onHold: client.setHolding
-                )
-                .frame(width: compact ? 130 : 162, height: 34)
-                .help("按住按钮或 ⌥ Option 说话；键盘快捷键仅在轻语位于前台时生效")
-            } else {
-                Label(
-                    client.microphoneRequested
-                        ? (client.canSendAudio ? "麦克风已开启" : "等待话语权限") : "麦克风已关闭",
-                    systemImage: client.transmitting ? "waveform" : "mic.slash"
-                )
-                .font(.system(size: 11)).foregroundStyle(
-                    client.transmitting ? Palette.accent : Color.secondary)
-            }
-        }.padding(.horizontal, compact ? 12 : 16).frame(height: 54)
+        }
+        .frame(maxWidth: .infinity)
+        .animation(.smooth(duration: 0.22), value: client.audioWarning != nil)
+        .animation(.smooth(duration: 0.22), value: client.talkMode)
+        .animation(.smooth(duration: 0.16), value: client.transmitting)
     }
-    private func voiceButton(
-        _ icon: String, label: String, active: Bool, action: @escaping () -> Void
+
+    private func voiceToggleButton(
+        _ icon: String, label: String, active: Bool, activeColor: Color,
+        action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Image(systemName: icon).font(.system(size: 17))
-                .foregroundStyle(active ? Palette.brand : Color.secondary)
-                .frame(width: 32, height: 32)
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(active ? activeColor : Color.secondary)
+                .frame(width: 34, height: 34)
+                .background(
+                    active ? activeColor.opacity(0.14) : Color.primary.opacity(0.001),
+                    in: Circle()
+                )
         }
-        .buttonStyle(.borderless).disabled(!client.connected).help(label).accessibilityLabel(label)
+        .buttonStyle(.plain)
+        .disabled(!client.connected)
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 
@@ -363,21 +599,29 @@ struct MemberPill: View {
     let speaking: Bool
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(speaking ? Palette.speaking : Color.secondary.opacity(0.3)).frame(
-                width: 6, height: 6)
+            Circle()
+                .fill(speaking ? Palette.speaking : Color.secondary.opacity(0.35))
+                .frame(width: 6, height: 6)
             Text(member.name + (isOwn ? "（你）" : "")).lineLimit(1)
             if member.deafened {
-                Image(systemName: "speaker.slash.fill").font(.system(size: 9))
+                Image(systemName: "speaker.slash.fill").font(.caption2)
             } else if member.muted {
-                Image(systemName: "mic.slash.fill").font(.system(size: 9))
+                Image(systemName: "mic.slash.fill").font(.caption2)
             }
-        }.font(.system(size: 12)).foregroundStyle(.secondary)
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(
-                speaking ? Palette.speaking.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 5)
-            )
-            .accessibilityLabel("\(member.name)\(isOwn ? "，你" : "")\(speaking ? "，正在说话" : "")")
+        }
+        .font(.callout)
+        .foregroundStyle(speaking ? .primary : .secondary)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(
+            speaking ? Palette.speaking.opacity(0.14) : Color.primary.opacity(0.045),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                speaking ? Palette.speaking.opacity(0.35) : Color.clear, lineWidth: 0.75)
+        )
+        .accessibilityLabel("\(member.name)\(isOwn ? "，你" : "")\(speaking ? "，正在说话" : "")")
     }
 }
 
@@ -390,88 +634,124 @@ struct ChatPane: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         if client.visibleMessages.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "bubble.left.and.bubble.right").font(
-                                    .system(size: 26, weight: .light))
-                                Text("还没有消息").font(.system(size: 13))
-                            }.foregroundStyle(.tertiary).frame(maxWidth: .infinity).padding(
-                                .top, 65)
+                            ContentUnavailableView {
+                                Label("还没有消息", systemImage: "bubble.left.and.bubble.right")
+                            } description: {
+                                Text(client.canChat ? "发送第一条频道消息" : "加入此频道后即可发送消息")
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 56)
                         }
                         ForEach(client.visibleMessages) { message in
                             HStack(alignment: .top, spacing: 10) {
                                 if message.scope == "system" {
-                                    Image(systemName: "info.circle").font(.system(size: 20))
-                                        .foregroundStyle(.secondary).frame(width: 26, height: 26)
+                                    Image(systemName: "info.circle")
+                                        .font(.title3)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
                                 } else {
-                                    Text(String(message.sender.prefix(1))).font(
-                                        .system(size: 12, weight: .medium)
-                                    )
-                                    .foregroundStyle(.secondary).frame(width: 26, height: 26)
-                                    .background(
-                                        Palette.selection, in: RoundedRectangle(cornerRadius: 6)
-                                    )
-                                    .accessibilityHidden(true)
+                                    Text(String(message.sender.prefix(1)))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 28)
+                                        .background(Palette.selection, in: Circle())
+                                        .accessibilityHidden(true)
                                 }
-                                VStack(alignment: .leading, spacing: 6) {
+                                VStack(alignment: .leading, spacing: 5) {
                                     HStack(spacing: 8) {
-                                        Text(message.sender).font(
-                                            .system(size: 12, weight: .semibold))
+                                        Text(message.sender)
+                                            .font(.subheadline.weight(.semibold))
                                         if message.scope == "server" || message.scope == "private" {
-                                            Text(message.scope == "server" ? "服务器消息" : "私信").font(
-                                                .system(size: 9)
-                                            ).foregroundStyle(.secondary)
+                                            Text(message.scope == "server" ? "服务器消息" : "私信")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(.quaternary.opacity(0.6), in: Capsule())
                                         }
-                                        Text(message.time, style: .time).font(.system(size: 10))
+                                        Text(message.time, style: .time)
+                                            .font(.caption2)
                                             .foregroundStyle(.tertiary)
                                     }
-                                    Text(message.text).font(.system(size: 13)).foregroundStyle(
-                                        message.scope == "system" ? .secondary : .primary
-                                    )
-                                    .textSelection(.enabled).lineSpacing(4).frame(
-                                        maxWidth: .infinity, alignment: .leading)
+                                    Text(message.text)
+                                        .font(.body)
+                                        .foregroundStyle(
+                                            message.scope == "system" ? .secondary : .primary
+                                        )
+                                        .textSelection(.enabled)
+                                        .lineSpacing(3)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                            }.id(message.id)
+                            }
+                            .id(message.id)
                         }
                         Color.clear.frame(height: 1).id("bottom")
-                    }.padding(22)
+                    }
+                    .padding(22)
                 }
-                .onChange(of: client.messages.count) { proxy.scrollTo("bottom", anchor: .bottom) }
+                .softBottomScrollEdge()
+                .onChange(of: client.messages.last?.id) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
                 .onChange(of: client.selectedChannel) {
                     draft = ""
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            HStack(spacing: 10) {
+            HStack(alignment: .bottom, spacing: 10) {
                 TextField(
                     client.canChat ? "发送消息…" : "加入频道后发送消息", text: $draft, axis: .vertical
                 )
-                .lineLimit(1...4).textFieldStyle(.plain).font(.system(size: 13)).disabled(
-                    !client.canChat
-                )
+                .lineLimit(1...4)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .padding(.vertical, 4)
+                .disabled(!client.canChat)
                 .onSubmit(send)
                 Button(action: send) {
-                    Image(systemName: "arrow.up").font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white).frame(width: 28, height: 28).background(
-                            Palette.accent, in: RoundedRectangle(cornerRadius: 8))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            canSend ? Palette.accent : Color.secondary.opacity(0.3), in: Circle())
                 }
-                .buttonStyle(.plain).disabled(
-                    !client.canChat || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || draft.utf8.count > 1024
-                )
+                .buttonStyle(.plain)
+                .disabled(!canSend)
                 .accessibilityLabel("发送消息")
-            }.padding(12).background(Palette.input, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.12)))
-                .padding(.horizontal, 22).padding(.bottom, 7)
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .padding(.vertical, 8)
+            .background(
+                Palette.input, in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 0.75)
+            )
+            .padding(.horizontal, 22)
+            .padding(.bottom, 6)
             HStack {
                 Text(draft.utf8.count > 1024 ? "消息超过 1024 字节，请缩短后发送" : "")
                 Spacer()
                 Text("Return 发送")
-            }.font(.system(size: 9)).foregroundStyle(
+            }
+            .font(.caption2)
+            .foregroundStyle(
                 draft.utf8.count > 1024 ? Color.orange : Color.secondary.opacity(0.65)
             )
-            .padding(.horizontal, 24).padding(.bottom, 14)
+            .padding(.horizontal, 26)
+            .padding(.bottom, 4)
         }
     }
+
+    private var canSend: Bool {
+        client.canChat
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && draft.utf8.count <= 1024
+    }
+
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 1024, client.canChat else { return }
@@ -480,36 +760,61 @@ struct ChatPane: View {
     }
 }
 
-// A true mouse-down/mouse-up control avoids toggling a microphone on a normal click.
-struct HoldToTalk: NSViewRepresentable {
+// Pure SwiftUI press-and-hold Liquid Glass capsule avoiding AppKit hosting cycles.
+struct HoldToTalk: View {
     let enabled: Bool
     let active: Bool
     let onHold: (Bool) -> Void
-    func makeNSView(context: Context) -> HoldButton {
-        let b = HoldButton()
-        b.bezelStyle = .rounded
-        b.onHold = onHold
-        return b
-    }
-    func updateNSView(_ view: HoldButton, context: Context) {
-        view.isEnabled = enabled
-        view.title = active ? "正在说话…" : "按住说话  ⌥"
-        view.onHold = onHold
-        view.contentTintColor = active ? .systemGreen : .secondaryLabelColor
-    }
-    @MainActor final class HoldButton: NSButton {
-        var onHold: ((Bool) -> Void)?
-        override func mouseDown(with event: NSEvent) {
-            guard isEnabled else { return }
-            highlight(true)
-            onHold?(true)
-            while let next = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
-                if next.type == .leftMouseUp { break }
-                let inside = bounds.contains(convert(next.locationInWindow, from: nil))
-                onHold?(inside)
-            }
-            highlight(false)
-            onHold?(false)
+    @State private var pressed = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: active ? "waveform" : "mic.fill")
+                .symbolEffect(.variableColor.iterative, isActive: active)
+            Text(active ? "正在说话…" : "按住说话  ⌥")
+                .lineLimit(1)
         }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(
+            active ? Palette.speaking : (enabled ? Color.primary : Color.secondary.opacity(0.6))
+        )
+        .padding(.horizontal, 16)
+        .frame(minWidth: 132)
+        .frame(height: 50)
+        .interactiveGlassCapsule(
+            tint: active ? Palette.speaking.opacity(0.32) : nil,
+            interactive: enabled
+        )
+        .scaleEffect(pressed && enabled ? 0.97 : 1.0)
+        .opacity(enabled ? 1.0 : 0.65)
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    guard enabled else { return }
+                    let inside =
+                        value.location.x >= 0 && value.location.y >= 0
+                        && value.location.x <= 240 && value.location.y <= 60
+                    if pressed != inside {
+                        pressed = inside
+                        onHold(inside)
+                    }
+                }
+                .onEnded { _ in
+                    if pressed {
+                        pressed = false
+                        onHold(false)
+                    }
+                }
+        )
+        .onChange(of: enabled) { _, isEnabled in
+            if !isEnabled && pressed {
+                pressed = false
+                onHold(false)
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel(active ? "正在说话" : "按住说话")
+        .accessibilityAddTraits(.isButton)
     }
 }

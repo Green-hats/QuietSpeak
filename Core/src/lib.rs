@@ -18,7 +18,7 @@ use tsclientlib::{
     prelude::*, ChannelId, ClientId, Codec, Connection, DisconnectOptions, Identity, MessageTarget,
     StreamItem,
 };
-use tsproto_packets::packets::AudioData;
+use tsproto_packets::packets::{AudioData, OutAudio};
 
 static EVENTS: OnceLock<Mutex<VecDeque<Value>>> = OnceLock::new();
 static COMMANDS: OnceLock<mpsc::UnboundedSender<Command>> = OnceLock::new();
@@ -69,6 +69,26 @@ enum Command {
 }
 fn one() -> f32 {
     1.0
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MuteSync {
+    synced: Option<(bool, bool)>,
+}
+
+impl MuteSync {
+    fn reset(&mut self) {
+        self.synced = None;
+    }
+
+    fn pending_update(&self, requested_mic: bool, deafened: bool) -> Option<(bool, bool)> {
+        let desired = (!requested_mic, deafened);
+        (self.synced != Some(desired)).then_some(desired)
+    }
+
+    fn mark_synced(&mut self, state: (bool, bool)) {
+        self.synced = Some(state);
+    }
 }
 
 #[no_mangle]
@@ -193,6 +213,7 @@ async fn session(
     let mut connecting_since = Instant::now();
     let mut requested_mic = false;
     let mut deafened = false;
+    let mut mute_sync = MuteSync::default();
     let mut chat_delivery = ChatDelivery::default();
     let mut speakers: HashMap<ClientId, Instant> = HashMap::new();
     let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
@@ -230,9 +251,13 @@ async fn session(
                         if let Err(e) = result { emit(json!({"type":"error","message":e.to_string()})); }
                     },
                     Command::Audio{microphone, deafened:new_deaf, volume} => {
-                        audio.volume.store(volume.clamp(0.0,1.5).to_bits(),Ordering::Relaxed);
+                        audio.volume.store(audio::sanitize_volume(volume).to_bits(),Ordering::Relaxed);
+                        let was_mic = requested_mic;
+                        let was_deaf = deafened;
                         deafened = new_deaf;
-                        if deafened {audio.reset();}
+                        if !was_deaf && deafened {
+                            audio.reset();
+                        }
                         let opus = con.get_state().ok().and_then(|s| s.clients.get(&s.own_client)
                             .and_then(|c| s.channels.get(&c.channel))).map(|c|matches!(c.codec,Codec::OpusVoice|Codec::OpusMusic)).unwrap_or(false);
                         requested_mic = microphone && !deafened;
@@ -240,22 +265,50 @@ async fn session(
                             requested_mic = false;
                             emit(json!({"type":"audioError","capture":true,"message":"当前频道使用旧版编码，第一版仅支持 Opus 语音频道"}));
                         }
-                        // Close capture and empty queued frames before publishing muted state.
-                        if let Err(e) = audio.set_capture(requested_mic) {
-                            requested_mic = false;
+                        // Only touch capture when transmission state changes so volume adjustments
+                        // never interrupt active voice or flood the server with client updates.
+                        if was_mic && !requested_mic {
                             let _ = audio.set_capture(false);
-                            emit(json!({"type":"audioError","capture":true,"message":format!("无法开启麦克风：{e:#}")}));
+                            while audio_rx.try_recv().is_ok() {}
+                            if connected && con.can_send_audio() {
+                                let eos = OutAudio::new(&AudioData::C2S {
+                                    id: 0,
+                                    codec: audio.current_codec(),
+                                    data: &[],
+                                });
+                                let _ = con.send_audio(eos);
+                            }
+                        } else if requested_mic && !audio.is_capturing() {
+                            if let Err(e) = audio.set_capture(true) {
+                                requested_mic = false;
+                                let _ = audio.set_capture(false);
+                                while audio_rx.try_recv().is_ok() {}
+                                emit(json!({"type":"audioError","capture":true,"message":format!("无法开启麦克风：{e:#}")}));
+                            }
+                        } else if !requested_mic && audio.is_capturing() {
+                            let _ = audio.set_capture(false);
+                            while audio_rx.try_recv().is_ok() {}
                         }
-                        while audio_rx.try_recv().is_ok() {}
                         if connected {
-                            if let Ok(state) = con.get_state() {
-                                if let Err(e) = state.client_update().set_input_muted(!requested_mic)
-                                    .set_output_muted(deafened).send_with_result(&mut con) {
-                                    emit(json!({"type":"error","message":e.to_string()}));
+                            if let Some((input_muted, output_muted)) =
+                                mute_sync.pending_update(requested_mic, deafened)
+                            {
+                                if let Ok(state) = con.get_state() {
+                                    match state
+                                        .client_update()
+                                        .set_input_muted(input_muted)
+                                        .set_output_muted(output_muted)
+                                        .send_with_result(&mut con)
+                                    {
+                                        Ok(_) => mute_sync.mark_synced((input_muted, output_muted)),
+                                        Err(e) => emit(json!({"type":"error","message":e.to_string()})),
+                                    }
                                 }
                             }
                         }
-                        emit(json!({"type":"audioState","microphone":requested_mic,"deafened":deafened}));
+                        if requested_mic != was_mic || deafened != was_deaf {
+                            emit(json!({"type":"audioState","microphone":requested_mic,"deafened":deafened}));
+                        }
                     },
                 }
             },
@@ -305,7 +358,10 @@ async fn session(
                         subscribing = false;
                         connecting_since = Instant::now();
                         requested_mic = false;
+                        mute_sync.reset();
+                        speakers.clear();
                         audio.set_capture(false)?;
+                        while audio_rx.try_recv().is_ok() {}
                         audio.reset();
                         chat_delivery.clear();
                         emit(json!({"type":"reconnecting"}));
@@ -326,7 +382,17 @@ async fn session(
             },
         }
     }
+    let was_mic = requested_mic;
     audio.set_capture(false)?;
+    while audio_rx.try_recv().is_ok() {}
+    if was_mic && connected && con.can_send_audio() {
+        let eos = OutAudio::new(&AudioData::C2S {
+            id: 0,
+            codec: audio.current_codec(),
+            data: &[],
+        });
+        let _ = con.send_audio(eos);
+    }
     audio.reset();
     if con.disconnect(DisconnectOptions::new()).is_ok() {
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -385,5 +451,18 @@ mod tests {
         let text = unsafe { CStr::from_ptr(p).to_str().unwrap().to_owned() };
         assert!(text.contains("你好"));
         unsafe { qs_free_string(p) };
+    }
+    #[test]
+    fn mute_sync_skips_redundant_updates_and_resets_on_reconnect() {
+        let mut sync = MuteSync::default();
+        assert_eq!(sync.pending_update(false, false), Some((true, false)));
+        sync.mark_synced((true, false));
+        // Volume-only adjustments with unchanged mute flags must not send client updates.
+        assert_eq!(sync.pending_update(false, false), None);
+        assert_eq!(sync.pending_update(true, false), Some((false, false)));
+        sync.mark_synced((false, false));
+        assert_eq!(sync.pending_update(true, false), None);
+        sync.reset();
+        assert_eq!(sync.pending_update(true, false), Some((false, false)));
     }
 }

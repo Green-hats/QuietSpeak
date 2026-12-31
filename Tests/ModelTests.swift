@@ -9,11 +9,18 @@ import Foundation
         try check(" example.com ", "example.com")
         try check("127.0.0.1:3918", "127.0.0.1:3918")
         try check("[::1]", "[::1]:9987")
+        try check("[::1]:3918", "[::1]:3918")
         try check("::1", "[::1]:9987")
         try check("ts3server://example.com?nickname=abc", "example.com")
         try check("ts3server://example.com:3918", "example.com:3918")
+        try check("ts3server://example.com?port=3918&nickname=abc", "example.com:3918")
+        try check("ts3server://[::1]:3918", "[::1]:3918")
+        try check("ts3server://[::1]?port=3918", "[::1]:3918")
+        try check("ts3server://[::1]", "[::1]:9987")
         for bad in [
-            "", "some host", "host:0", "host:65536", "host:abc", "host:", ":9987",
+            "", "some host", "host:0", "host:65536", "host:abc", "host:+9987", "host:", ":9987",
+            "[]", "[]:9987", "[example]", "ts3server://", "ts3server://?port=9987",
+            "ts3server://example.com?port=0", "ts3server://example.com?port=abc",
             "https://example.com",
         ] {
             do {
