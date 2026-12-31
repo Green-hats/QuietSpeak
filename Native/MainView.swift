@@ -203,7 +203,10 @@ private struct ChannelListView: View {
             }
         }
         .listStyle(.inset)
-        .navigationTitle("频道")
+        .scrollContentBackground(.hidden)
+        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.65))
+        .hideTopScrollEdge()
+        .navigationTitle(client.connected ? "频道" : "")
         .overlay {
             if client.channels.isEmpty {
                 VStack(spacing: 10) {
@@ -322,11 +325,12 @@ private struct DetailWorkspaceView: View {
                     Button {
                         if client.busy { client.disconnect() } else { client.showConnection = true }
                     } label: {
-                        Label(
-                            client.busy ? "断开" : "连接",
-                            systemImage: client.busy ? "xmark.circle" : "network")
+                        HStack(spacing: 6) {
+                            Image(systemName: client.busy ? "xmark.circle" : "network")
+                            Text(client.busy ? "断开" : "连接")
+                        }
+                        .padding(.horizontal, 12)
                     }
-                    .labelStyle(.titleAndIcon)
                     .help(client.busy ? "断开连接" : "连接服务器 ⌘K")
                 }
                 #if compiler(>=6.2)
@@ -477,7 +481,7 @@ private struct VoiceDockView: View {
                 // Keep the Liquid Glass capsules compact and centered so sidebar
                 // open/close animations translate rather than reallocating glass surfaces.
                 HStack(spacing: 10) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
                         Image(systemName: "person.crop.circle.fill")
                             .font(.system(size: 22))
                             .symbolRenderingMode(.hierarchical)
@@ -498,7 +502,7 @@ private struct VoiceDockView: View {
                                     .lineLimit(1)
                             }
                         }
-                        .frame(minWidth: 56, maxWidth: 112, alignment: .leading)
+                        .frame(minWidth: 68, maxWidth: 130, alignment: .leading)
 
                         Divider().frame(height: 24)
 
@@ -516,19 +520,22 @@ private struct VoiceDockView: View {
                             activeColor: .orange
                         ) { client.toggleDeafen() }
 
+                        Spacer(minLength: 24)
+
                         Picker("说话方式", selection: $client.talkMode) {
                             ForEach(TalkMode.allCases) { Text($0.rawValue).tag($0) }
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
-                        .frame(width: 96)
+                        .frame(width: 102)
                         .disabled(!client.connected)
                         .onChange(of: client.talkMode) {
                             client.holding = false
                             client.updateAudio()
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 18)
+                    .frame(minWidth: 360, idealWidth: 480, maxWidth: 540)
                     .frame(height: 50)
                     .voiceDockSurface()
 
@@ -554,8 +561,8 @@ private struct VoiceDockView: View {
                         }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(client.transmitting ? Palette.speaking : Color.secondary)
-                        .padding(.horizontal, 16)
-                        .frame(minWidth: 120)
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 112)
                         .frame(height: 50)
                         .interactiveGlassCapsule(
                             tint: client.transmitting ? Palette.speaking.opacity(0.28) : nil,
@@ -778,8 +785,8 @@ struct HoldToTalk: View {
         .foregroundStyle(
             active ? Palette.speaking : (enabled ? Color.primary : Color.secondary.opacity(0.6))
         )
-        .padding(.horizontal, 16)
-        .frame(minWidth: 132)
+        .padding(.horizontal, 14)
+        .frame(minWidth: 112)
         .frame(height: 50)
         .interactiveGlassCapsule(
             tint: active ? Palette.speaking.opacity(0.32) : nil,
@@ -794,7 +801,7 @@ struct HoldToTalk: View {
                     guard enabled else { return }
                     let inside =
                         value.location.x >= 0 && value.location.y >= 0
-                        && value.location.x <= 240 && value.location.y <= 60
+                        && value.location.x <= 220 && value.location.y <= 56
                     if pressed != inside {
                         pressed = inside
                         onHold(inside)

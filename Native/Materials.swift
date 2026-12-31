@@ -157,6 +157,18 @@ extension View {
         #endif
     }
 
+    @ViewBuilder func hideTopScrollEdge() -> some View {
+        #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                self.scrollEdgeEffectHidden(true, for: .top)
+            } else {
+                self
+            }
+        #else
+            self
+        #endif
+    }
+
     @ViewBuilder func morphingGlassID<ID: Hashable & Sendable>(
         _ id: ID, in namespace: Namespace.ID
     ) -> some View {
