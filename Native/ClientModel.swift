@@ -77,7 +77,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
             [weak self] event in
             MainActor.assumeIsolated {
                 let modifiers = event.modifierFlags.intersection([.option, .command, .control])
-                self?.setHolding(modifiers == .option)
+                self?.setHolding(modifiers == .option, requireActiveApp: true)
             }
             return event
         }
@@ -249,9 +249,10 @@ enum TalkMode: String, CaseIterable, Identifiable {
             testingSpeakers = false
         }
     }
-    func setHolding(_ value: Bool) {
+    func setHolding(_ value: Bool, requireActiveApp: Bool = false) {
         guard talkMode == .pushToTalk else { return }
-        let next = value && microphoneEnabled && connected && NSApp.isActive
+        let activeAppOK = !requireActiveApp || NSApp.isActive
+        let next = value && microphoneEnabled && !deafened && connected && activeAppOK
         if holding != next {
             holding = next
             updateAudio()

@@ -544,7 +544,7 @@ private struct VoiceDockView: View {
                             enabled: client.connected && client.microphoneEnabled
                                 && !client.deafened,
                             active: client.transmitting,
-                            onHold: client.setHolding
+                            onHold: { client.setHolding($0) }
                         )
                         .morphingGlassID("voiceActionPill", in: voiceGlassNamespace)
                         .help("按住按钮或 ⌥ Option 说话；键盘快捷键仅在轻语位于前台时生效")
@@ -767,61 +767,94 @@ struct ChatPane: View {
     }
 }
 
-// Pure SwiftUI press-and-hold Liquid Glass capsule avoiding AppKit hosting cycles.
+// Non-blocking mouse-down/drag/up hold control sharing the exact same active visual state as Option.
 struct HoldToTalk: View {
     let enabled: Bool
     let active: Bool
     let onHold: (Bool) -> Void
-    @State private var pressed = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: active ? "waveform" : "mic.fill")
-                .symbolEffect(.variableColor.iterative, isActive: active)
-            Text(active ? "正在说话…" : "按住说话  ⌥")
-                .lineLimit(1)
+        ZStack {
+            HStack(spacing: 6) {
+                Image(systemName: active ? "waveform" : "mic.fill")
+                    .symbolEffect(.variableColor.iterative, isActive: active)
+                Text(active ? "正在说话…" : "按住说话  ⌥")
+                    .lineLimit(1)
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(
+                active
+                    ? Palette.speaking
+                    : (enabled ? Color.primary : Color.secondary.opacity(0.6))
+            )
         }
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(
-            active ? Palette.speaking : (enabled ? Color.primary : Color.secondary.opacity(0.6))
-        )
         .padding(.horizontal, 14)
         .frame(minWidth: 112)
         .frame(height: 50)
         .interactiveGlassCapsule(
             tint: active ? Palette.speaking.opacity(0.32) : nil,
-            interactive: enabled
+            interactive: false
         )
-        .scaleEffect(pressed && enabled ? 0.97 : 1.0)
+        .scaleEffect(active && enabled ? 0.97 : 1.0)
         .opacity(enabled ? 1.0 : 0.65)
-        .contentShape(Capsule())
-        .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                .onChanged { value in
-                    guard enabled else { return }
-                    let inside =
-                        value.location.x >= 0 && value.location.y >= 0
-                        && value.location.x <= 220 && value.location.y <= 56
-                    if pressed != inside {
-                        pressed = inside
-                        onHold(inside)
-                    }
-                }
-                .onEnded { _ in
-                    if pressed {
-                        pressed = false
-                        onHold(false)
-                    }
-                }
-        )
-        .onChange(of: enabled) { _, isEnabled in
-            if !isEnabled && pressed {
-                pressed = false
-                onHold(false)
-            }
+        .animation(.smooth(duration: 0.16), value: active)
+        .overlay {
+            HoldMouseOverlay(enabled: enabled, onHold: onHold)
         }
+        .onChange(of: enabled) { _, isEnabled in
+            if !isEnabled { onHold(false) }
+        }
+        .onDisappear { onHold(false) }
         .accessibilityElement()
         .accessibilityLabel(active ? "正在说话" : "按住说话")
         .accessibilityAddTraits(.isButton)
+    }
+}
+
+private struct HoldMouseOverlay: NSViewRepresentable {
+    let enabled: Bool
+    let onHold: (Bool) -> Void
+
+    func makeNSView(context: Context) -> HoldTrackingView {
+        let view = HoldTrackingView()
+        view.isHoldEnabled = enabled
+        view.onHold = onHold
+        return view
+    }
+
+    func updateNSView(_ view: HoldTrackingView, context: Context) {
+        view.isHoldEnabled = enabled
+        view.onHold = onHold
+    }
+
+    @MainActor final class HoldTrackingView: NSView {
+        var isHoldEnabled = false
+        var onHold: ((Bool) -> Void)?
+        private var tracking = false
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard isHoldEnabled else { return }
+            tracking = true
+            onHold?(true)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard tracking else { return }
+            guard isHoldEnabled else {
+                tracking = false
+                onHold?(false)
+                return
+            }
+            let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+            onHold?(inside)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard tracking else { return }
+            tracking = false
+            onHold?(false)
+        }
     }
 }

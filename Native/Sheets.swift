@@ -23,8 +23,6 @@ struct ConnectionSheet: View {
                     TextField("昵称", text: $nickname, prompt: Text("昵称"))
                 } header: {
                     Text(isNew ? "添加服务器" : "连接服务器")
-                } footer: {
-                    Text("默认端口 9987，支持 ts3server:// 链接与 IPv6 地址。")
                 }
 
                 Section("安全") {
