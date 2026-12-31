@@ -8,7 +8,7 @@
 
 连接你的 TeamSpeak 3 服务器，浏览频道、语音交流和发送消息。
 
-[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#快速开始) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.1.9-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
+[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#快速开始) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.2.0-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
 
 [**简体中文**](README.md) · [English](README.en.md)
 
@@ -30,15 +30,15 @@
 | --- | --- |
 | 原生界面 | SwiftUI / AppKit 三栏、可折叠侧栏、深色外观；新系统使用 Liquid Glass，旧系统使用 Material |
 | 服务器与频道 | TS3 连接、SRV / TSDNS 发现、自动重连、收藏、频道树与密码频道 |
-| 语音交流 | Opus 语音收发、多人混音、按键 / 持续说话、麦克风关闭、耳机静音与播放音量 |
+| 语音交流 | Opus 语音收发、多人混音、按键（支持全局与自定义键）/ 持续说话、成员独立音量与本地静音、输入/输出设备热切换与断线自动恢复 |
 | 文字消息 | 频道消息收发，接收服务器消息及私信 |
 | macOS 集成 | 菜单栏控制、扬声器测试；收藏存入 UserDefaults，身份和记住的密码存入钥匙串 |
 
-当前版本 **0.1.9**，界面为简体中文。[发行说明与校验文件](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.1.9)。
+当前版本 **0.2.0**，界面为简体中文。[发行说明与校验文件](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.2.0)。
 
 ## 快速开始
 
-下载安装包：[Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.1.9/QuietSpeak-0.1.9-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.1.9/QuietSpeak-0.1.9-macOS-x86_64.dmg)。打开 DMG，将 `QuietSpeak.app` 拖入“应用程序”并打开；运行需要 macOS 14+。
+下载安装包：[Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.2.0/QuietSpeak-0.2.0-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.2.0/QuietSpeak-0.2.0-macOS-x86_64.dmg)。打开 DMG，将 `QuietSpeak.app` 拖入“应用程序”并打开；运行需要 macOS 14+。
 
 自行构建还需 Xcode Command Line Tools（包含 `swift-format`）、Rust、CMake 和 Python 3.9+。推荐 Xcode 26+ 以包含 Liquid Glass；Rust 1.101.0 由 `rust-toolchain.toml` 固定。
 
@@ -53,7 +53,7 @@ open dist/QuietSpeak.app
 
 1. 添加服务器地址、昵称和可选密码，连接后加入频道。
 2. 麦克风默认关闭，点击开启并授予 macOS 麦克风权限。
-3. 按住底部按钮或 `⌥ Option` 说话；键盘按键仅在 App 位于前台时生效，也可切换为持续说话。
+3. 按住底部按钮或 `⌥ Option`（可在语音设置中自定义按键及开启全局按键说话）说话，也可切换为持续说话。
 
 系统侧栏按钮控制服务器栏，`⌘⇧2` 控制频道列表；分隔线可调整宽度。切换频道会关闭麦克风，耳机静音会停止发送语音。关闭窗口后仍保留菜单栏控制。
 
@@ -71,8 +71,8 @@ Swift 管理原生界面，Rust / Tokio 处理协议与音频，通过 C ABI 交
 
 ## 限制与排查
 
-- 语音仅支持 OpusVoice / OpusMusic；暂无全局按键说话、语音激活、回声消除、私信发送、文件传输、权限管理和身份导入。
-- 使用系统默认音频设备；切换设备后如无声音，请重新连接。
+- 语音仅支持 OpusVoice / OpusMusic；暂无语音激活、回声消除、私信发送、文件传输、权限管理和身份导入。
+- 开启全局按键说话需要在“系统设置 → 隐私与安全性 → 输入监控”中允许轻语。
 - Apple Silicon 已通过本机验证，Intel、更多 macOS 版本和双端语音仍需进一步验收。
 
 听不到声音时，检查耳机静音与播放音量，使用语音设置中的“测试扬声器”，再检查系统输出设备。`No route to host` 通常需检查网络和代理；SRV 域名不应手动追加默认端口。

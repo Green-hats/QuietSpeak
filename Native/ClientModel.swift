@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CoreGraphics
 import SwiftUI
 
 @_silgen_name("qs_initialize") private func coreInitialize()
@@ -24,6 +25,17 @@ enum TalkMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+extension PTTModifier {
+    fileprivate var nsModifierFlag: NSEvent.ModifierFlags {
+        switch self {
+        case .option: .option
+        case .control: .control
+        case .shift: .shift
+        case .command: .command
+        }
+    }
+}
+
 @MainActor final class ClientModel: ObservableObject {
     @Published var bookmarks: [ServerBookmark]
     @Published var selectedBookmark: UUID?
@@ -41,52 +53,114 @@ enum TalkMode: String, CaseIterable, Identifiable {
     @Published var deafened = false
     @Published var holding = false
     @Published var canSendAudio = false
-    @Published var talkMode: TalkMode = .pushToTalk
-    @Published var volume: Double = 1
+    @Published var talkMode: TalkMode
+    @Published var volume: Double
     @Published var speaking: Set<UInt16> = []
     @Published var showConnection = false
     @Published var showSettings = false
     @Published var error: String?
     @Published var audioWarning: String?
-    @Published var outputDevice = "系统默认输出设备"
+    @Published var outputDevice = "系统默认"
+    @Published var inputDevices: [AudioDeviceOption] = []
+    @Published var outputDevices: [AudioDeviceOption] = []
+    @Published var defaultInputDevice = "系统默认"
+    @Published var defaultOutputDevice = "系统默认"
+    @Published var selectedInputDeviceID: String
+    @Published var selectedOutputDeviceID: String
+    @Published var pttShortcut: PTTShortcut
+    @Published var globalPushToTalk: Bool
+    @Published var hasInputMonitoringPermission = false
+    @Published var recordingShortcut = false {
+        didSet {
+            if recordingShortcut { setHolding(false) }
+        }
+    }
+    @Published var memberVolumes: [String: Double]
     @Published var testingSpeakers = false
+    private var previousMemberVolumes: [String: Double] = [:]
+    private var syncedClientVolumes: [UInt16: Double] = [:]
     private var speakerTimes: [UInt16: Date] = [:]
     private var timer: Timer?
-    private var eventMonitor: Any?
+    private var localEventMonitor: Any?
+    private var globalEventMonitor: Any?
     private var inactiveObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
     private var permissionRequest = UUID()
     private var lastAudio: String?
     private var welcomed = false
     private var followJoinedChannel = true
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: "bookmarks"),
+        let defaults = UserDefaults.standard
+        let loadedBookmarks: [ServerBookmark]
+        if let data = defaults.data(forKey: "bookmarks"),
             let saved = try? JSONDecoder().decode([ServerBookmark].self, from: data)
         {
-            bookmarks = saved
+            loadedBookmarks = saved
         } else {
-            bookmarks = []
+            loadedBookmarks = []
         }
-        selectedBookmark = bookmarks.first?.id
+        bookmarks = loadedBookmarks
+        selectedBookmark = loadedBookmarks.first?.id
+
+        if let savedMode = defaults.string(forKey: AppPreferences.talkModeKey),
+            let parsedMode = TalkMode(rawValue: savedMode)
+        {
+            talkMode = parsedMode
+        } else {
+            talkMode = .pushToTalk
+        }
+        if defaults.object(forKey: AppPreferences.volumeKey) != nil {
+            volume = AppPreferences.clampVolume(defaults.double(forKey: AppPreferences.volumeKey))
+        } else {
+            volume = 1.0
+        }
+        selectedInputDeviceID = defaults.string(forKey: AppPreferences.inputDeviceKey) ?? ""
+        selectedOutputDeviceID = defaults.string(forKey: AppPreferences.outputDeviceKey) ?? ""
+        if let shortcutData = defaults.data(forKey: AppPreferences.pttShortcutKey),
+            let savedShortcut = try? JSONDecoder().decode(PTTShortcut.self, from: shortcutData)
+        {
+            pttShortcut = savedShortcut
+        } else {
+            pttShortcut = .defaultOption
+        }
+        globalPushToTalk = defaults.bool(forKey: AppPreferences.globalPTTKey)
+        if let volData = defaults.data(forKey: AppPreferences.memberVolumesKey),
+            let savedVolumes = try? JSONDecoder().decode([String: Double].self, from: volData)
+        {
+            memberVolumes = savedVolumes.mapValues { AppPreferences.clampMemberVolume($0) }
+        } else {
+            memberVolumes = [:]
+        }
+
         coreInitialize()
+        sendAudioDevices()
+
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
         timer?.tolerance = 0.015
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
-            [weak self] event in
-            MainActor.assumeIsolated {
-                let modifiers = event.modifierFlags.intersection([.option, .command, .control])
-                self?.setHolding(modifiers == .option, requireActiveApp: true)
-            }
-            return event
-        }
+
+        hasInputMonitoringPermission = CGPreflightListenEventAccess()
+        configureKeyMonitors()
+
         inactiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.setHolding(false) }
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.globalPushToTalk || !self.hasInputMonitoringPermission {
+                    self.setHolding(false)
+                }
+            }
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshInputMonitoringPermission() }
         }
     }
+
     var selectedServer: ServerBookmark? { bookmarks.first { $0.id == selectedBookmark } }
     var busy: Bool { status != .offline }
     var connected: Bool { status == .connected }
@@ -143,6 +217,244 @@ enum TalkMode: String, CaseIterable, Identifiable {
         if selectedBookmark == item.id { selectedBookmark = bookmarks.first?.id }
         saveBookmarks()
     }
+
+    // MARK: - Settings & Devices
+
+    func persistTalkMode() {
+        UserDefaults.standard.set(talkMode.rawValue, forKey: AppPreferences.talkModeKey)
+        holding = false
+        updateAudio()
+    }
+
+    func persistVolume() {
+        let clamped = AppPreferences.clampVolume(volume)
+        if volume != clamped { volume = clamped }
+        UserDefaults.standard.set(clamped, forKey: AppPreferences.volumeKey)
+        updateAudio()
+    }
+
+    func refreshAudioDevices() {
+        send(["op": "listDevices"])
+    }
+
+    func setInputDevice(_ id: String) {
+        guard selectedInputDeviceID != id else { return }
+        selectedInputDeviceID = id
+        UserDefaults.standard.set(id, forKey: AppPreferences.inputDeviceKey)
+        sendAudioDevices()
+    }
+
+    func setOutputDevice(_ id: String) {
+        guard selectedOutputDeviceID != id else { return }
+        selectedOutputDeviceID = id
+        UserDefaults.standard.set(id, forKey: AppPreferences.outputDeviceKey)
+        sendAudioDevices()
+    }
+
+    private func sendAudioDevices() {
+        var payload: [String: Any] = ["op": "audioDevices"]
+        if !selectedInputDeviceID.isEmpty { payload["input"] = selectedInputDeviceID }
+        if !selectedOutputDeviceID.isEmpty { payload["output"] = selectedOutputDeviceID }
+        send(payload)
+    }
+
+    func setPTTShortcut(_ shortcut: PTTShortcut) {
+        guard pttShortcut != shortcut else { return }
+        setHolding(false)
+        pttShortcut = shortcut
+        if let data = try? JSONEncoder().encode(shortcut) {
+            UserDefaults.standard.set(data, forKey: AppPreferences.pttShortcutKey)
+        }
+    }
+
+    func setGlobalPushToTalk(_ enabled: Bool) {
+        globalPushToTalk = enabled
+        UserDefaults.standard.set(enabled, forKey: AppPreferences.globalPTTKey)
+        if enabled {
+            hasInputMonitoringPermission = CGPreflightListenEventAccess()
+            if !hasInputMonitoringPermission {
+                _ = CGRequestListenEventAccess()
+                hasInputMonitoringPermission = CGPreflightListenEventAccess()
+            }
+        } else {
+            setHolding(false)
+        }
+        configureKeyMonitors()
+    }
+
+    func refreshInputMonitoringPermission() {
+        let granted = CGPreflightListenEventAccess()
+        if hasInputMonitoringPermission != granted {
+            hasInputMonitoringPermission = granted
+            configureKeyMonitors()
+        }
+    }
+
+    func authorizeInputMonitoring() {
+        _ = CGRequestListenEventAccess()
+        refreshInputMonitoringPermission()
+        if !hasInputMonitoringPermission {
+            openInputMonitoringSettings()
+        }
+    }
+
+    func openInputMonitoringSettings() {
+        if let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+        {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Per-member volume & local mute
+
+    func memberVolume(for member: Member) -> Double {
+        memberVolumes[member.persistentKey] ?? 1.0
+    }
+
+    func isMemberLocallyMuted(_ member: Member) -> Bool {
+        memberVolume(for: member) <= 0.001
+    }
+
+    func setMemberVolume(_ value: Double, for member: Member) {
+        guard member.id != ownID else { return }
+        let clamped = AppPreferences.clampMemberVolume(value)
+        let key = member.persistentKey
+        if clamped > 0.001 {
+            previousMemberVolumes[key] = clamped
+        }
+        if abs(clamped - 1.0) < 0.005 {
+            memberVolumes.removeValue(forKey: key)
+        } else {
+            memberVolumes[key] = clamped
+        }
+        persistMemberVolumes()
+        if connected {
+            let effective = abs(clamped - 1.0) < 0.005 ? 1.0 : clamped
+            send(["op": "clientVolume", "client": member.id, "volume": effective])
+            syncedClientVolumes[member.id] = effective
+        }
+    }
+
+    func toggleMemberLocalMute(_ member: Member) {
+        guard member.id != ownID else { return }
+        if isMemberLocallyMuted(member) {
+            let restored = previousMemberVolumes[member.persistentKey] ?? 1.0
+            setMemberVolume(restored > 0.05 ? restored : 1.0, for: member)
+        } else {
+            let current = memberVolume(for: member)
+            if current > 0.001 { previousMemberVolumes[member.persistentKey] = current }
+            setMemberVolume(0.0, for: member)
+        }
+    }
+
+    private func persistMemberVolumes() {
+        if let data = try? JSONEncoder().encode(memberVolumes) {
+            UserDefaults.standard.set(data, forKey: AppPreferences.memberVolumesKey)
+        }
+    }
+
+    private func syncMemberVolumes() {
+        guard connected else { return }
+        let activeIDs = Set(members.map(\.id))
+        syncedClientVolumes = syncedClientVolumes.filter { activeIDs.contains($0.key) }
+        for member in members where member.id != ownID {
+            let target = memberVolume(for: member)
+            let synced = syncedClientVolumes[member.id]
+            if synced != target && (abs(target - 1.0) >= 0.005 || synced != nil) {
+                send(["op": "clientVolume", "client": member.id, "volume": target])
+                syncedClientVolumes[member.id] = target
+            }
+        }
+    }
+
+    // MARK: - Key Monitors
+
+    private func configureKeyMonitors() {
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+            self.localEventMonitor = nil
+        }
+        if let globalEventMonitor {
+            NSEvent.removeMonitor(globalEventMonitor)
+            self.globalEventMonitor = nil
+        }
+
+        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown, .keyUp]
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            let type = event.type
+            let flags = event.modifierFlags
+            let keyCode: UInt16 = (type == .keyDown || type == .keyUp) ? event.keyCode : 0
+            let isRepeat = (type == .keyDown || type == .keyUp) ? event.isARepeat : false
+            var consume = false
+            MainActor.assumeIsolated {
+                if let self {
+                    consume = self.handleKeyEvent(
+                        type: type, flags: flags, keyCode: keyCode, isRepeat: isRepeat,
+                        isGlobal: false)
+                }
+            }
+            return consume ? nil : event
+        }
+
+        if globalPushToTalk && hasInputMonitoringPermission {
+            globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) {
+                [weak self] event in
+                let type = event.type
+                let flags = event.modifierFlags
+                let keyCode: UInt16 = (type == .keyDown || type == .keyUp) ? event.keyCode : 0
+                let isRepeat = (type == .keyDown || type == .keyUp) ? event.isARepeat : false
+                Task { @MainActor in
+                    _ = self?.handleKeyEvent(
+                        type: type, flags: flags, keyCode: keyCode, isRepeat: isRepeat,
+                        isGlobal: true)
+                }
+            }
+        }
+    }
+
+    private func isTypingInTextInput() -> Bool {
+        guard let responder = NSApp.keyWindow?.firstResponder else { return false }
+        return responder is NSTextView || responder is NSText
+    }
+
+    private func handleKeyEvent(
+        type: NSEvent.EventType, flags: NSEvent.ModifierFlags, keyCode: UInt16, isRepeat: Bool,
+        isGlobal: Bool
+    ) -> Bool {
+        guard !recordingShortcut, talkMode == .pushToTalk else { return false }
+
+        if let modifier = pttShortcut.modifier, pttShortcut.keyCode == nil {
+            guard type == .flagsChanged else { return false }
+            let relevant = flags.intersection([.option, .command, .control, .shift])
+            let pressed = relevant == modifier.nsModifierFlag
+            setHolding(pressed, requireActiveApp: !isGlobal)
+            return false
+        }
+
+        guard let targetCode = pttShortcut.keyCode else { return false }
+        guard type == .keyDown || type == .keyUp, keyCode == targetCode else { return false }
+
+        if !isGlobal && isTypingInTextInput() {
+            return false
+        }
+
+        let armed = connected && microphoneEnabled && !deafened
+        if type == .keyDown {
+            if !isRepeat {
+                setHolding(true, requireActiveApp: !isGlobal)
+            }
+            return !isGlobal && armed
+        }
+        if type == .keyUp {
+            setHolding(false, requireActiveApp: false)
+            return !isGlobal && armed
+        }
+        return false
+    }
+
+    // MARK: - Connection & Audio
+
     func connect(_ item: ServerBookmark, password: String = "") {
         guard !busy else { return }
         do {
@@ -152,6 +464,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
             messages = []
             speaking = []
             speakerTimes = [:]
+            syncedClientVolumes = [:]
             ownID = 0
             currentChannel = 0
             selectedChannel = nil
@@ -238,7 +551,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
     func testSpeakers() {
         guard !testingSpeakers else { return }
         guard volume > 0 else {
-            audioWarning = "请先提高播放音量，再测试扬声器。"
+            audioWarning = "当前播放音量为 0%"
             return
         }
         audioWarning = nil
@@ -274,8 +587,10 @@ enum TalkMode: String, CaseIterable, Identifiable {
         holding = false
         updateAudio()
         send(["op": "disconnect"])
-        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
+        if let globalEventMonitor { NSEvent.removeMonitor(globalEventMonitor) }
         if let inactiveObserver { NotificationCenter.default.removeObserver(inactiveObserver) }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
         timer?.invalidate()
     }
     private func send(_ payload: [String: Any]) {
@@ -314,7 +629,9 @@ enum TalkMode: String, CaseIterable, Identifiable {
         case "connected":
             status = .connected
             statusDetail = "连接成功"
+            syncedClientVolumes = [:]
             updateAudio()
+            syncMemberVolumes()
         case "reconnecting":
             status = .reconnecting
             statusDetail = "连接中断，正在尝试重连…"
@@ -322,6 +639,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
             holding = false
             canSendAudio = false
             lastAudio = nil
+            syncedClientVolumes = [:]
             members = []
             channels = []
             speaking = []
@@ -333,6 +651,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
             holding = false
             canSendAudio = false
             activeBookmark = nil
+            syncedClientVolumes = [:]
             members = []
             channels = []
             currentChannel = 0
@@ -349,6 +668,7 @@ enum TalkMode: String, CaseIterable, Identifiable {
             if changed { currentChannel = s.currentChannel }
             if channels != s.channels { channels = s.channels }
             if members != s.clients { members = s.clients }
+            syncMemberVolumes()
             if changed {
                 // Moving channels resets a held key and active capture.
                 holding = false
@@ -398,9 +718,26 @@ enum TalkMode: String, CaseIterable, Identifiable {
                 holding = false
                 updateAudio()
             }
+        case "audioRecovered":
+            if audioWarning != nil { audioWarning = nil }
         case "audioDevice":
             let deviceName = event["name"] as? String ?? "系统默认输出设备"
             if outputDevice != deviceName { outputDevice = deviceName }
+        case "audioDevices":
+            guard let data = try? JSONSerialization.data(withJSONObject: event),
+                let payload = try? JSONDecoder().decode(AudioDevicesPayload.self, from: data)
+            else { return }
+            if inputDevices != payload.inputs { inputDevices = payload.inputs }
+            if outputDevices != payload.outputs { outputDevices = payload.outputs }
+            if defaultInputDevice != payload.defaultInput {
+                defaultInputDevice = payload.defaultInput
+            }
+            if defaultOutputDevice != payload.defaultOutput {
+                defaultOutputDevice = payload.defaultOutput
+            }
+            if selectedOutputDeviceID.isEmpty, outputDevice != payload.defaultOutput {
+                outputDevice = payload.defaultOutput
+            }
         case "error", "fatal": error = event["message"] as? String ?? "发生未知错误"
         default: break
         }

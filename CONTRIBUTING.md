@@ -25,7 +25,7 @@ xcrun swift-format format --in-place --recursive --configuration .swift-format N
 
 ## 验证范围
 
-0.1.9 已通过本机 Apple Silicon 构建、签名、18 项 Rust 测试和 Swift 模型检查。自动测试覆盖编解码、帧拼接、重采样、包乱序 / 回绕、静音状态同步、音量校验、聊天回显、地址和频道排序，不自动连接公共服务器或打开麦克风。
+0.2.0 已通过本机 Apple Silicon 构建、签名、19 项 Rust 测试和 Swift 模型检查。自动测试覆盖编解码、帧拼接、重采样、包乱序 / 回绕、静音状态同步、音量与成员独立音量校验、聊天回显、地址、频道排序、音频设备与快捷键配置，不自动连接公共服务器或打开麦克风。
 
 双端语音、蓝牙、Intel 实机及更多 macOS 版本仍需验收。相关改动在 PR 中记录 macOS、架构、设备、频道编码和结果；远端构建结果见 [Actions](https://github.com/Green-hats/QuietSpeak/actions)。
 
@@ -42,7 +42,7 @@ python3 Scripts/package-release.py
 
 打包生成当前架构的 App DMG、源码 ZIP 和 SHA-256 文件。Opus 静态链接，App 使用 ad-hoc 签名；Developer ID 签名与公证尚未接入。
 
-维护者决定发布并完成验收后，推送与 VERSION 相符的 `v版本` 标签。工作流完成双架构构建并创建 **Release 草稿**；核对安装包、源码、校验文件和说明后再手动发布。当前版本 [0.1.9](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.1.9)。
+维护者决定发布并完成验收后，推送与 VERSION 相符的 `v版本` 标签。工作流完成双架构构建并创建 **Release 草稿**；核对安装包、源码、校验文件和说明后再手动发布。当前版本 [0.2.0](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.2.0)。
 
 ## 第三方与后续工作
 
@@ -54,4 +54,4 @@ python3 Scripts/generate-notices.py
 
 缺失的许可证文本需按固定上游修订补齐，不能忽略。自有代码按 [MIT](LICENSE) 发布，第三方修改保留原许可。
 
-优先完善设备选择和切换恢复、双端语音及多系统验收；后续考虑全局按键说话、语音激活、回声处理、私信与身份导入，以及签名公证。计划不代表已实现，也没有承诺日期。
+优先完善双端语音及多系统验收；后续考虑语音激活、回声处理、私信与身份导入，以及签名公证。计划不代表已实现，也没有承诺日期。

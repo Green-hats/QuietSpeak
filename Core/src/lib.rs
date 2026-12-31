@@ -66,6 +66,15 @@ enum Command {
         #[serde(default = "one")]
         volume: f32,
     },
+    ListDevices,
+    AudioDevices {
+        input: Option<String>,
+        output: Option<String>,
+    },
+    ClientVolume {
+        client: u16,
+        volume: f32,
+    },
 }
 fn one() -> f32 {
     1.0
@@ -109,22 +118,43 @@ pub extern "C" fn qs_initialize() {
                     }
                 };
                 runtime.block_on(async {
+                    let mut preferred_input: Option<String> = None;
+                    let mut preferred_output: Option<String> = None;
                     while let Some(command) = rx.recv().await {
-                        if let Command::Connect {
-                            address,
-                            nickname,
-                            password,
-                            identity,
-                        } = command
-                        {
-                            if let Err(e) =
-                                session(address, nickname, password, identity, &mut rx).await
-                            {
-                                emit(json!({"type":"error", "message":format!("{e:#}")}));
+                        match command {
+                            Command::Connect {
+                                address,
+                                nickname,
+                                password,
+                                identity,
+                            } => {
+                                if let Err(e) = session(
+                                    address,
+                                    nickname,
+                                    password,
+                                    identity,
+                                    &mut preferred_input,
+                                    &mut preferred_output,
+                                    &mut rx,
+                                )
+                                .await
+                                {
+                                    emit(json!({"type":"error", "message":format!("{e:#}")}));
+                                }
+                                emit(json!({"type":"disconnected"}));
                             }
-                            emit(json!({"type":"disconnected"}));
-                        } else if let Command::TestOutput { volume } = command {
-                            audio::test_output_offline(volume);
+                            Command::TestOutput { volume } => {
+                                audio::test_output_offline(volume, preferred_output.clone());
+                            }
+                            Command::ListDevices => {
+                                emit(audio::list_devices());
+                            }
+                            Command::AudioDevices { input, output } => {
+                                preferred_input = input.filter(|s| !s.trim().is_empty());
+                                preferred_output = output.filter(|s| !s.trim().is_empty());
+                                emit(audio::list_devices());
+                            }
+                            _ => {}
                         }
                     }
                 });
@@ -190,6 +220,8 @@ async fn session(
     nickname: String,
     password: String,
     saved: Option<String>,
+    preferred_input: &mut Option<String>,
+    preferred_output: &mut Option<String>,
     rx: &mut mpsc::UnboundedReceiver<Command>,
 ) -> Result<()> {
     let identity = match saved {
@@ -207,7 +239,7 @@ async fn session(
         .output_muted(false)
         .connect()?;
     let (audio_tx, mut audio_rx) = mpsc::channel(5);
-    let mut audio = audio::Audio::new(audio_tx);
+    let mut audio = audio::Audio::new(audio_tx, preferred_input.clone(), preferred_output.clone());
     let mut connected = false;
     let mut subscribing = false;
     let mut connecting_since = Instant::now();
@@ -217,6 +249,7 @@ async fn session(
     let mut chat_delivery = ChatDelivery::default();
     let mut speakers: HashMap<ClientId, Instant> = HashMap::new();
     let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
+    let mut tick_count: u64 = 0;
     loop {
         tokio::select! {
             cmd = rx.recv() => {
@@ -228,6 +261,26 @@ async fn session(
                         if let Err(e) = audio.test_output(volume) {
                             emit(json!({"type":"audioError","message":format!("无法测试扬声器：{e:#}")}));
                         }
+                    },
+                    Command::ListDevices => {
+                        emit(audio::list_devices());
+                    },
+                    Command::AudioDevices{input, output} => {
+                        *preferred_input = input.filter(|s| !s.trim().is_empty());
+                        *preferred_output = output.filter(|s| !s.trim().is_empty());
+                        if let Err(e) = audio.set_devices(
+                            preferred_input.clone(),
+                            preferred_output.clone(),
+                            requested_mic,
+                        ) {
+                            emit(json!({"type":"audioError","message":format!("切换音频设备失败：{e:#}")}));
+                        } else {
+                            emit(json!({"type":"audioRecovered"}));
+                        }
+                        emit(audio::list_devices());
+                    },
+                    Command::ClientVolume{client, volume} => {
+                        audio.set_client_volume(ClientId(client), volume);
                     },
                     Command::Join{channel,password} => {
                         let result: Result<()> = (|| {
@@ -378,7 +431,11 @@ async fn session(
                 }
             },
             _ = heartbeat.tick() => {
+                tick_count = tick_count.wrapping_add(1);
                 if !connected && connecting_since.elapsed()>Duration::from_secs(30) {return Err(anyhow!("连接超时，请检查地址、UDP 端口和服务器状态"));}
+                if connected {
+                    audio.poll_recovery(tick_count.is_multiple_of(4), requested_mic);
+                }
             },
         }
     }
@@ -422,7 +479,21 @@ fn publish_snapshot(con: &Connection, audio: &audio::Audio) {
             );
         }
         let channels:Vec<_> = s.channels.values().map(|c|json!({"id":c.id.0,"parent":c.parent.0,"order":c.order.0,"name":c.name,"topic":c.topic,"locked":c.has_password.unwrap_or(false),"codec":format!("{:?}",c.codec)})).collect();
-        let clients:Vec<_> = s.clients.values().map(|c|json!({"id":c.id.0,"channel":c.channel.0,"name":c.name,"muted":c.input_muted,"deafened":c.output_muted})).collect();
+        let clients: Vec<_> = s
+            .clients
+            .values()
+            .map(|c| {
+                let uid = c.uid.as_ref().map(|u| {
+                    let mut hex = String::with_capacity(u.0.len() * 2);
+                    for byte in &u.0 {
+                        use std::fmt::Write;
+                        let _ = write!(&mut hex, "{byte:02x}");
+                    }
+                    hex
+                });
+                json!({"id":c.id.0,"uid":uid,"channel":c.channel.0,"name":c.name,"muted":c.input_muted,"deafened":c.output_muted})
+            })
+            .collect();
         emit(
             json!({"type":"snapshot","server":s.server.name,"welcome":s.server.welcome_message,"own":s.own_client.0,"currentChannel":current,"channels":channels,"clients":clients}),
         );
@@ -444,6 +515,15 @@ mod tests {
     fn command_utf8_validation_and_event_ownership() {
         assert!(serde_json::from_str::<Command>(
             r#"{"op":"audio","microphone":false,"deafened":true}"#
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<Command>(r#"{"op":"listDevices"}"#).is_ok());
+        assert!(serde_json::from_str::<Command>(
+            r#"{"op":"audioDevices","input":"coreaudio:mic-1","output":null}"#
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<Command>(
+            r#"{"op":"clientVolume","client":7,"volume":1.5}"#
         )
         .is_ok());
         emit(json!({"type":"test","text":"你好"}));

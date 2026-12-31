@@ -8,7 +8,7 @@
 
 Connect to your TeamSpeak 3 server, browse channels, talk and send messages.
 
-[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#quick-start) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.1.9-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
+[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#quick-start) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.2.0-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
 
 [简体中文](README.md) · [**English**](README.en.md)
 
@@ -30,15 +30,15 @@ Captured from a native window with fictional servers, members and messages.
 | --- | --- |
 | Native interface | SwiftUI / AppKit, collapsible sidebars and dark appearance; Liquid Glass on newer systems, Material on older systems |
 | Servers and channels | TS3 connection, SRV / TSDNS discovery, reconnection, bookmarks, channel tree and protected channels |
-| Voice | Opus, speaker mixing, push-to-talk / continuous mode, microphone mute, deafen and playback volume |
+| Voice | Opus, speaker mixing, push-to-talk (custom shortcut & optional global PTT) / continuous mode, per-user volume & local mute, audio device selection & hot-plug auto-recovery |
 | Messages | Send and receive channel messages; receive server and private messages |
 | macOS integration | Menu bar controls, speaker test, UserDefaults bookmarks and Keychain identity / remembered passwords |
 
-Current version: **0.1.9**, with a Simplified Chinese UI. [Release notes and checksums](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.1.9).
+Current version: **0.2.0**, with a Simplified Chinese UI. [Release notes and checksums](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.2.0).
 
 ## Quick start
 
-Download: [Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.1.9/QuietSpeak-0.1.9-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.1.9/QuietSpeak-0.1.9-macOS-x86_64.dmg). Open the DMG, drag `QuietSpeak.app` into Applications and open it. Requires macOS 14+.
+Download: [Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.2.0/QuietSpeak-0.2.0-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.2.0/QuietSpeak-0.2.0-macOS-x86_64.dmg). Open the DMG, drag `QuietSpeak.app` into Applications and open it. Requires macOS 14+.
 
 Building from source also requires Xcode Command Line Tools (including `swift-format`), Rust, CMake and Python 3.9+. Xcode 26+ is recommended for Liquid Glass. Rust 1.101.0 is pinned in `rust-toolchain.toml`.
 
@@ -53,7 +53,7 @@ The first build downloads Rust and Cargo dependencies. Vendored sources are incl
 
 1. Add a server address, nickname and optional password, then connect and join a channel.
 2. Enable the microphone, which starts disabled, and grant macOS microphone permission.
-3. Hold the bottom button or `⌥ Option` to talk. Keyboard push-to-talk works only while the App is foreground; continuous mode is also available.
+3. Hold the bottom button or `⌥ Option` (customizable in Audio Settings, with optional Global Push-to-Talk) to talk; continuous mode is also available.
 
 The system sidebar button toggles servers; `⌘⇧2` toggles channels. Drag the dividers to resize panes. Changing channels disables the microphone; deafen stops voice transmission. Closing the window keeps menu bar controls available.
 
@@ -71,8 +71,8 @@ Swift manages the native UI; Rust / Tokio handles the protocol and audio. C ABI 
 
 ## Limitations and troubleshooting
 
-- Voice supports OpusVoice / OpusMusic only. Global push-to-talk, voice activation, echo cancellation, private-message sending, file transfer, permission management and identity import are not implemented.
-- Audio uses the system default devices. Reconnect if audio stops after changing devices.
+- Voice supports OpusVoice / OpusMusic only. Voice activation, echo cancellation, private-message sending, file transfer, permission management and identity import are not implemented.
+- Global push-to-talk requires granting macOS Input Monitoring permission in System Settings.
 - Apple Silicon has been validated locally; Intel hardware, additional macOS versions and two-endpoint voice calls need further validation.
 
 For no sound, check deafen and volume, run the speaker test in audio settings and check the system output device. For `No route to host`, check your network and proxy. Do not append the default port to an SRV hostname.

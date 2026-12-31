@@ -405,7 +405,11 @@ private struct DetailWorkspaceView: View {
                                     member: member,
                                     isOwn: member.id == client.ownID,
                                     speaking: client.speaking.contains(member.id)
-                                        || member.id == client.ownID && client.transmitting)
+                                        || member.id == client.ownID && client.transmitting,
+                                    volume: client.memberVolume(for: member),
+                                    onVolumeChange: { client.setMemberVolume($0, for: member) },
+                                    onToggleMute: { client.toggleMemberLocalMute(member) }
+                                )
                             }
                         }
                         .padding(.horizontal, 22)
@@ -530,8 +534,7 @@ private struct VoiceDockView: View {
                         .frame(width: 102)
                         .disabled(!client.connected)
                         .onChange(of: client.talkMode) {
-                            client.holding = false
-                            client.updateAudio()
+                            client.persistTalkMode()
                         }
                     }
                     .padding(.horizontal, 18)
@@ -544,10 +547,11 @@ private struct VoiceDockView: View {
                             enabled: client.connected && client.microphoneEnabled
                                 && !client.deafened,
                             active: client.transmitting,
+                            shortcutBadge: client.pttShortcut.badge,
                             onHold: { client.setHolding($0) }
                         )
                         .morphingGlassID("voiceActionPill", in: voiceGlassNamespace)
-                        .help("按住按钮或 ⌥ Option 说话；键盘快捷键仅在轻语位于前台时生效")
+                        .help("按住说话 (\(client.pttShortcut.displayName))")
                     } else {
                         HStack(spacing: 6) {
                             Image(systemName: client.transmitting ? "waveform" : "mic.slash")
@@ -604,31 +608,126 @@ struct MemberPill: View {
     let member: Member
     let isOwn: Bool
     let speaking: Bool
+    let volume: Double
+    let onVolumeChange: (Double) -> Void
+    let onToggleMute: () -> Void
+    @State private var showVolume = false
+    @State private var hovered = false
+
+    private var localMuted: Bool { !isOwn && volume <= 0.001 }
+    private var hasCustomVolume: Bool { !isOwn && !localMuted && abs(volume - 1.0) >= 0.01 }
+
     var body: some View {
-        HStack(spacing: 6) {
+        let pill = HStack(spacing: 6) {
             Circle()
-                .fill(speaking ? Palette.speaking : Color.secondary.opacity(0.35))
+                .fill(speaking && !localMuted ? Palette.speaking : Color.secondary.opacity(0.35))
                 .frame(width: 6, height: 6)
             Text(member.name + (isOwn ? "（你）" : "")).lineLimit(1)
-            if member.deafened {
+            if localMuted {
+                Image(systemName: "speaker.slash.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if member.deafened {
                 Image(systemName: "speaker.slash.fill").font(.caption2)
             } else if member.muted {
                 Image(systemName: "mic.slash.fill").font(.caption2)
             }
+            if hasCustomVolume {
+                Text("\(Int((volume * 100).rounded()))%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
         }
         .font(.callout)
-        .foregroundStyle(speaking ? .primary : .secondary)
+        .foregroundStyle(speaking && !localMuted ? .primary : .secondary)
         .padding(.horizontal, 11)
         .padding(.vertical, 6)
         .background(
-            speaking ? Palette.speaking.opacity(0.14) : Color.primary.opacity(0.045),
+            localMuted
+                ? Color.orange.opacity(hovered ? 0.16 : 0.11)
+                : (speaking
+                    ? Palette.speaking.opacity(hovered ? 0.2 : 0.14)
+                    : Color.primary.opacity(hovered ? 0.08 : 0.045)),
             in: Capsule()
         )
         .overlay(
             Capsule().strokeBorder(
-                speaking ? Palette.speaking.opacity(0.35) : Color.clear, lineWidth: 0.75)
+                localMuted
+                    ? Color.orange.opacity(0.35)
+                    : (speaking ? Palette.speaking.opacity(0.35) : Color.clear),
+                lineWidth: 0.75)
         )
-        .accessibilityLabel("\(member.name)\(isOwn ? "，你" : "")\(speaking ? "，正在说话" : "")")
+        .accessibilityLabel(
+            "\(member.name)\(isOwn ? "，你" : "")\(localMuted ? "，已静音" : "")\(speaking ? "，正在说话" : "")"
+        )
+
+        if isOwn {
+            pill
+        } else {
+            pill
+                .contentShape(Capsule())
+                .onHover { hovered = $0 }
+                .onTapGesture { showVolume = true }
+                .popover(isPresented: $showVolume, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(member.name)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(localMuted ? "静音" : "\(Int((volume * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(localMuted ? .orange : .secondary)
+                        }
+                        HStack(spacing: 8) {
+                            Button {
+                                onToggleMute()
+                            } label: {
+                                Image(
+                                    systemName: localMuted
+                                        ? "speaker.slash.fill" : "speaker.wave.2.fill"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(localMuted ? .orange : .secondary)
+                                .frame(width: 18)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(localMuted ? "取消静音" : "静音")
+
+                            Slider(
+                                value: Binding(get: { volume }, set: { onVolumeChange($0) }),
+                                in: 0...2.0
+                            )
+                            .labelsHidden()
+                        }
+                        HStack(spacing: 8) {
+                            Button(localMuted ? "取消静音" : "静音") {
+                                onToggleMute()
+                            }
+                            .controlSize(.small)
+                            .tint(.primary)
+                            Spacer()
+                            Button("重置") {
+                                onVolumeChange(1.0)
+                            }
+                            .controlSize(.small)
+                            .tint(.primary)
+                            .disabled(abs(volume - 1.0) < 0.01)
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 216)
+                }
+                .contextMenu {
+                    Button(localMuted ? "取消静音" : "静音") {
+                        onToggleMute()
+                    }
+                    Button("重置音量") {
+                        onVolumeChange(1.0)
+                    }
+                    .disabled(abs(volume - 1.0) < 0.01)
+                }
+        }
     }
 }
 
@@ -767,10 +866,11 @@ struct ChatPane: View {
     }
 }
 
-// Non-blocking mouse-down/drag/up hold control sharing the exact same active visual state as Option.
+// Non-blocking mouse-down/drag/up hold control sharing the exact same active visual state as PTT key.
 struct HoldToTalk: View {
     let enabled: Bool
     let active: Bool
+    let shortcutBadge: String
     let onHold: (Bool) -> Void
 
     var body: some View {
@@ -778,7 +878,7 @@ struct HoldToTalk: View {
             HStack(spacing: 6) {
                 Image(systemName: active ? "waveform" : "mic.fill")
                     .symbolEffect(.variableColor.iterative, isActive: active)
-                Text(active ? "正在说话…" : "按住说话  ⌥")
+                Text(active ? "正在说话…" : "按住说话  \(shortcutBadge)")
                     .lineLimit(1)
             }
             .font(.subheadline.weight(.medium))

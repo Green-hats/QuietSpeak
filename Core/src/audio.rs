@@ -2,11 +2,15 @@ use anyhow::{anyhow, Context, Result};
 use audiopus::coder::Encoder;
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
-    SampleFormat, Stream,
+    Device, DeviceId, SampleFormat, Stream,
 };
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
-    Arc, Mutex,
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::mpsc;
 use tsclientlib::{
@@ -26,6 +30,105 @@ pub fn sanitize_volume(volume: f32) -> f32 {
     }
 }
 
+pub fn sanitize_client_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
+fn normalize_device_id(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+fn device_name(device: &Device, fallback: &str) -> String {
+    device
+        .description()
+        .map(|d| d.name().to_owned())
+        .unwrap_or_else(|_| fallback.to_owned())
+}
+
+fn device_id_string(device: &Device) -> Option<String> {
+    device.id().ok().map(|id| id.to_string())
+}
+
+fn resolve_output_device(preferred: Option<&str>) -> Result<Device> {
+    let host = cpal::default_host();
+    if let Some(id_str) = preferred.filter(|s| !s.is_empty()) {
+        if let Ok(id) = id_str.parse::<DeviceId>() {
+            if let Some(device) = host.device_by_id(&id) {
+                if device.default_output_config().is_ok() {
+                    return Ok(device);
+                }
+            }
+        }
+    }
+    host.default_output_device().context("没有可用的输出设备")
+}
+
+fn resolve_input_device(preferred: Option<&str>) -> Result<Device> {
+    let host = cpal::default_host();
+    if let Some(id_str) = preferred.filter(|s| !s.is_empty()) {
+        if let Ok(id) = id_str.parse::<DeviceId>() {
+            if let Some(device) = host.device_by_id(&id) {
+                if device.default_input_config().is_ok() {
+                    return Ok(device);
+                }
+            }
+        }
+    }
+    host.default_input_device().context("没有可用的麦克风")
+}
+
+pub fn list_devices() -> Value {
+    let host = cpal::default_host();
+    let inputs: Vec<Value> = host
+        .input_devices()
+        .map(|iter| {
+            iter.filter_map(|device| {
+                let id = device_id_string(&device)?;
+                let name = device_name(&device, "输入设备");
+                Some(json!({"id": id, "name": name}))
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    let outputs: Vec<Value> = host
+        .output_devices()
+        .map(|iter| {
+            iter.filter_map(|device| {
+                let id = device_id_string(&device)?;
+                let name = device_name(&device, "输出设备");
+                Some(json!({"id": id, "name": name}))
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    let default_input = host
+        .default_input_device()
+        .map(|d| device_name(&d, "系统默认麦克风"))
+        .unwrap_or_else(|| "无可用麦克风".into());
+    let default_output = host
+        .default_output_device()
+        .map(|d| device_name(&d, "系统默认输出设备"))
+        .unwrap_or_else(|| "无可用输出设备".into());
+    json!({
+        "type": "audioDevices",
+        "inputs": inputs,
+        "outputs": outputs,
+        "defaultInput": default_input,
+        "defaultOutput": default_output
+    })
+}
+
 pub struct Audio {
     playback: Option<Stream>,
     capture: Option<Stream>,
@@ -34,11 +137,22 @@ pub struct Audio {
     pub codec: Arc<AtomicU8>,
     tone: Arc<AtomicU32>,
     handler: Arc<Mutex<AudioHandler<ClientId>>>,
+    client_volumes: HashMap<ClientId, f32>,
     sender: mpsc::Sender<OutPacket>,
+    preferred_input: Option<String>,
+    preferred_output: Option<String>,
+    active_input_id: Option<String>,
+    active_output_id: Option<String>,
+    playback_needs_recovery: Arc<AtomicBool>,
+    capture_needs_recovery: Arc<AtomicBool>,
 }
 
 impl Audio {
-    pub fn new(sender: mpsc::Sender<OutPacket>) -> Self {
+    pub fn new(
+        sender: mpsc::Sender<OutPacket>,
+        preferred_input: Option<String>,
+        preferred_output: Option<String>,
+    ) -> Self {
         Self {
             playback: None,
             capture: None,
@@ -47,16 +161,71 @@ impl Audio {
             codec: Arc::new(AtomicU8::new(0)),
             tone: Arc::new(AtomicU32::new(0)),
             handler: Arc::new(Mutex::new(AudioHandler::new())),
+            client_volumes: HashMap::new(),
             sender,
+            preferred_input: normalize_device_id(preferred_input),
+            preferred_output: normalize_device_id(preferred_output),
+            active_input_id: None,
+            active_output_id: None,
+            playback_needs_recovery: Arc::new(AtomicBool::new(false)),
+            capture_needs_recovery: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    pub fn set_client_volume(&mut self, client: ClientId, volume: f32) {
+        let vol = sanitize_client_volume(volume);
+        if (vol - 1.0).abs() < f32::EPSILON {
+            self.client_volumes.remove(&client);
+        } else {
+            self.client_volumes.insert(client, vol);
+        }
+        if let Ok(mut handler) = self.handler.lock() {
+            if vol <= 0.0 {
+                handler.get_mut_queues().remove(&client);
+            } else if let Some(queue) = handler.get_mut_queues().get_mut(&client) {
+                queue.volume = vol;
+            }
+        }
+    }
+
+    pub fn client_volume(&self, client: ClientId) -> f32 {
+        self.client_volumes.get(&client).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_devices(
+        &mut self,
+        input: Option<String>,
+        output: Option<String>,
+        capture_wanted: bool,
+    ) -> Result<()> {
+        let next_input = normalize_device_id(input);
+        let next_output = normalize_device_id(output);
+        let output_changed = self.preferred_output != next_output;
+        let input_changed = self.preferred_input != next_input;
+        self.preferred_input = next_input;
+        self.preferred_output = next_output;
+
+        if output_changed && self.playback.is_some() {
+            self.playback = None;
+            self.active_output_id = None;
+            self.start_playback()?;
+        }
+        if input_changed && (self.capture.is_some() || capture_wanted) {
+            self.gate.store(false, Ordering::SeqCst);
+            self.capture = None;
+            self.active_input_id = None;
+            if capture_wanted {
+                self.set_capture(true)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn start_playback(&mut self) -> Result<()> {
         if self.playback.is_some() {
             return Ok(());
         }
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("没有可用的输出设备")?;
+        let device = resolve_output_device(self.preferred_output.as_deref())?;
         let config = device.default_output_config()?;
         let channels = config.channels() as usize;
         let rate = config.sample_rate();
@@ -68,10 +237,12 @@ impl Audio {
         let handler = self.handler.clone();
         let volume = self.volume.clone();
         let mut render = Renderer::new(handler, volume, self.tone.clone(), channels, rate);
-        let err = |e| {
+        let recovery_flag = self.playback_needs_recovery.clone();
+        let err = move |e| {
+            recovery_flag.store(true, Ordering::Relaxed);
             crate::emit(
-                serde_json::json!({"type":"audioError", "message": format!("输出设备错误：{e}")}),
-            )
+                json!({"type":"audioError", "message": format!("输出设备已变更或出错，正在尝试自动恢复：{e}")}),
+            );
         };
         let stream = match config.sample_format() {
             SampleFormat::F32 => device.build_output_stream(
@@ -126,13 +297,13 @@ impl Audio {
         };
         stream.play()?;
         self.playback = Some(stream);
-        let name = device
-            .description()
-            .map(|d| d.name().to_owned())
-            .unwrap_or_else(|_| "系统默认输出设备".into());
-        crate::emit(serde_json::json!({"type":"audioDevice", "name":name}));
+        self.playback_needs_recovery.store(false, Ordering::Relaxed);
+        self.active_output_id = device_id_string(&device);
+        let name = device_name(&device, "系统默认输出设备");
+        crate::emit(json!({"type":"audioDevice", "name":name, "id":self.active_output_id}));
         Ok(())
     }
+
     pub fn test_output(&mut self, volume: f32) -> Result<()> {
         self.volume
             .store(sanitize_volume(volume).to_bits(), Ordering::Relaxed);
@@ -140,9 +311,11 @@ impl Audio {
         self.tone.store(TEST_TONE_SAMPLES, Ordering::Relaxed);
         Ok(())
     }
+
     pub fn is_capturing(&self) -> bool {
         self.capture.is_some() && self.gate.load(Ordering::SeqCst)
     }
+
     pub fn current_codec(&self) -> CodecType {
         if self.codec.load(Ordering::Relaxed) == 1 {
             CodecType::OpusMusic
@@ -150,10 +323,13 @@ impl Audio {
             CodecType::OpusVoice
         }
     }
+
     pub fn set_capture(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
             self.gate.store(false, Ordering::SeqCst);
             self.capture = None;
+            self.active_input_id = None;
+            self.capture_needs_recovery.store(false, Ordering::Relaxed);
             return Ok(());
         }
         if self.is_capturing() {
@@ -161,9 +337,7 @@ impl Audio {
         }
         self.gate.store(false, Ordering::SeqCst);
         if self.capture.is_none() {
-            let device = cpal::default_host()
-                .default_input_device()
-                .context("没有可用的麦克风")?;
+            let device = resolve_input_device(self.preferred_input.as_deref())?;
             let config = device.default_input_config()?;
             let mut encoder = Capture::new(
                 self.sender.clone(),
@@ -172,10 +346,12 @@ impl Audio {
                 config.channels() as usize,
                 config.sample_rate(),
             )?;
-            let err = |e| {
+            let recovery_flag = self.capture_needs_recovery.clone();
+            let err = move |e| {
+                recovery_flag.store(true, Ordering::Relaxed);
                 crate::emit(
-                    serde_json::json!({"type":"audioError", "capture":true, "message":format!("麦克风错误：{e}")}),
-                )
+                    json!({"type":"audioError", "message":format!("麦克风已变更或出错，正在尝试自动恢复：{e}")}),
+                );
             };
             let stream = match config.sample_format() {
                 SampleFormat::F32 => device.build_input_stream(
@@ -230,18 +406,74 @@ impl Audio {
             };
             stream.play()?;
             self.capture = Some(stream);
+            self.capture_needs_recovery.store(false, Ordering::Relaxed);
+            self.active_input_id = device_id_string(&device);
         }
         self.gate.store(true, Ordering::SeqCst);
         Ok(())
     }
+
+    /// Rebuilds audio streams automatically after CoreAudio hot-plug or default device switch.
+    pub fn poll_recovery(&mut self, check_device_change: bool, capture_wanted: bool) {
+        let mut recovered = false;
+
+        let output_switched = check_device_change
+            && self.playback.is_some()
+            && resolve_output_device(self.preferred_output.as_deref())
+                .ok()
+                .and_then(|d| device_id_string(&d))
+                != self.active_output_id;
+
+        if self.playback_needs_recovery.swap(false, Ordering::Relaxed) || output_switched {
+            self.playback = None;
+            self.active_output_id = None;
+            if self.start_playback().is_ok() {
+                recovered = true;
+            }
+        }
+
+        let input_switched = check_device_change
+            && capture_wanted
+            && self.capture.is_some()
+            && resolve_input_device(self.preferred_input.as_deref())
+                .ok()
+                .and_then(|d| device_id_string(&d))
+                != self.active_input_id;
+
+        if (self.capture_needs_recovery.swap(false, Ordering::Relaxed) || input_switched)
+            && capture_wanted
+        {
+            self.gate.store(false, Ordering::SeqCst);
+            self.capture = None;
+            self.active_input_id = None;
+            if self.set_capture(true).is_ok() {
+                recovered = true;
+            }
+        }
+
+        if recovered {
+            crate::emit(list_devices());
+            crate::emit(json!({"type": "audioRecovered"}));
+        }
+    }
+
     pub fn reset(&self) {
         if let Ok(mut h) = self.handler.lock() {
             h.reset();
         }
     }
+
     pub fn receive(&self, client: ClientId, packet: InAudioBuf) -> Result<()> {
+        let vol = self.client_volume(client);
+        if vol <= 0.0 {
+            return Ok(());
+        }
         let mut handler = self.handler.lock().map_err(|_| anyhow!("音频队列不可用"))?;
-        receive_packet(&mut handler, client, packet)
+        receive_packet(&mut handler, client, packet)?;
+        if let Some(queue) = handler.get_mut_queues().get_mut(&client) {
+            queue.volume = vol;
+        }
+        Ok(())
     }
 }
 
@@ -271,13 +503,13 @@ fn receive_packet(
     }
 }
 
-pub fn test_output_offline(volume: f32) {
+pub fn test_output_offline(volume: f32, preferred_output: Option<String>) {
     std::thread::spawn(move || {
         let (sender, _receiver) = mpsc::channel(1);
-        let mut audio = Audio::new(sender);
+        let mut audio = Audio::new(sender, None, preferred_output);
         if let Err(error) = audio.test_output(volume) {
             crate::emit(
-                serde_json::json!({"type":"audioError", "message":format!("无法测试扬声器：{error:#}")}),
+                json!({"type":"audioError", "message":format!("无法测试扬声器：{error:#}")}),
             );
             return;
         }
@@ -690,6 +922,45 @@ mod tests {
         assert_eq!(sanitize_volume(f32::NAN), 1.0);
         assert_eq!(sanitize_volume(f32::INFINITY), 1.0);
         assert_eq!(sanitize_volume(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_client_volume(-1.0), 0.0);
+        assert_eq!(sanitize_client_volume(1.8), 1.8);
+        assert_eq!(sanitize_client_volume(5.0), 2.0);
+        assert_eq!(sanitize_client_volume(f32::NAN), 1.0);
+    }
+    #[test]
+    fn per_client_volume_scales_and_mutes_independently() {
+        let mut encoder = Encoder::new(
+            audiopus::SampleRate::Hz48000,
+            audiopus::Channels::Mono,
+            audiopus::Application::Voip,
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let mut audio = Audio::new(tx, None, None);
+        audio.set_client_volume(ClientId(7), 0.0);
+        for id in 10..14 {
+            audio
+                .receive(ClientId(7), voice_packet(id, &mut encoder))
+                .unwrap();
+        }
+        assert!(
+            !audio
+                .handler
+                .lock()
+                .unwrap()
+                .get_queues()
+                .contains_key(&ClientId(7)),
+            "Locally muted speaker must not enqueue audio"
+        );
+        audio.set_client_volume(ClientId(7), 1.75);
+        for id in 20..24 {
+            audio
+                .receive(ClientId(7), voice_packet(id, &mut encoder))
+                .unwrap();
+        }
+        let guard = audio.handler.lock().unwrap();
+        let queue = guard.get_queues().get(&ClientId(7)).unwrap();
+        assert!((queue.volume - 1.75).abs() < 1e-6);
     }
     #[test]
     fn capture_rejects_zero_channels_or_sample_rate() {
