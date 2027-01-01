@@ -2,11 +2,21 @@ import AVFoundation
 import AppKit
 import CoreGraphics
 import SwiftUI
+import UserNotifications
 
 @_silgen_name("qs_initialize") private func coreInitialize()
 @_silgen_name("qs_command") private func coreCommand(_ json: UnsafePointer<CChar>)
 @_silgen_name("qs_poll") private func corePoll() -> UnsafeMutablePointer<CChar>
 @_silgen_name("qs_free_string") private func coreFree(_ pointer: UnsafeMutablePointer<CChar>)
+@_silgen_name("qs_identity_inspect") private func coreIdentityInspect(
+    _ saved: UnsafePointer<CChar>
+) -> UnsafeMutablePointer<CChar>
+@_silgen_name("qs_identity_import") private func coreIdentityImport(
+    _ raw: UnsafePointer<CChar>
+) -> UnsafeMutablePointer<CChar>
+@_silgen_name("qs_identity_export") private func coreIdentityExport(
+    _ saved: UnsafePointer<CChar>
+) -> UnsafeMutablePointer<CChar>
 
 enum ConnectionStatus {
     case offline, connecting, connected, reconnecting
@@ -37,6 +47,52 @@ extension PTTModifier {
     }
 }
 
+private final class NotificationBridge: NSObject, UNUserNotificationCenterDelegate {
+    private var authorizedRequested = false
+
+    private var isBundledApp: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    func install() {
+        guard isBundledApp else { return }
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func requestPermissionIfNeeded() {
+        guard isBundledApp, !authorizedRequested else { return }
+        authorizedRequested = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in
+        }
+    }
+
+    func post(title: String, body: String) {
+        guard isBundledApp else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { _ in }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            NSApp.activate()
+            if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        completionHandler()
+    }
+}
+
 @MainActor final class ClientModel: ObservableObject {
     @Published var bookmarks: [ServerBookmark]
     @Published var selectedBookmark: UUID?
@@ -50,6 +106,9 @@ extension PTTModifier {
     @Published var ownID: UInt16 = 0
     @Published var currentChannel: UInt64 = 0
     @Published var selectedChannel: UInt64?
+    @Published var privateTargetID: UInt16?
+    @Published var privateTargetName: String?
+    @Published var latestPoke: PokeNotice?
     @Published var microphoneEnabled = false
     @Published var deafened = false
     @Published var holding = false
@@ -61,7 +120,10 @@ extension PTTModifier {
     @Published var inputLevel: Double = 0
     @Published var inputLevelActive = false
     @Published var soundCuesEnabled: Bool
+    @Published var notificationsEnabled: Bool
     @Published var hasMicrophonePermission = false
+    @Published var identitySummary: IdentitySummary?
+    @Published var pendingDeepLink: DeepLinkRequest?
     @Published var speaking: Set<UInt16> = []
     @Published var showConnection = false
     @Published var showSettings = false
@@ -84,9 +146,14 @@ extension PTTModifier {
     }
     @Published var memberVolumes: [String: Double]
     @Published var testingSpeakers = false
+    private let notifications = NotificationBridge()
     private var previousMemberVolumes: [String: Double] = [:]
     private var syncedClientVolumes: [UInt16: Double] = [:]
     private var previousChannelMembers: Set<UInt16>?
+    private var pendingJoinChannelName: String?
+    private var pendingJoinChannelID: UInt64?
+    private var pendingJoinChannelPassword: String?
+    private var pokeDismissTask: Task<Void, Never>?
     private var inputMonitoringActive = false
     private var speakerTimes: [UInt16: Date] = [:]
     private var timer: Timer?
@@ -135,6 +202,11 @@ extension PTTModifier {
         } else {
             soundCuesEnabled = true
         }
+        if defaults.object(forKey: AppPreferences.notificationsKey) != nil {
+            notificationsEnabled = defaults.bool(forKey: AppPreferences.notificationsKey)
+        } else {
+            notificationsEnabled = true
+        }
         selectedInputDeviceID = defaults.string(forKey: AppPreferences.inputDeviceKey) ?? ""
         selectedOutputDeviceID = defaults.string(forKey: AppPreferences.outputDeviceKey) ?? ""
         if let shortcutData = defaults.data(forKey: AppPreferences.pttShortcutKey),
@@ -155,6 +227,8 @@ extension PTTModifier {
 
         coreInitialize()
         sendAudioDevices()
+        notifications.install()
+        refreshIdentitySummary()
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
@@ -198,7 +272,10 @@ extension PTTModifier {
         guard microphoneRequested && canSendAudio else { return false }
         return talkMode != .voiceActivity || vadSpeaking
     }
-    var canChat: Bool { connected && selectedChannel == currentChannel }
+    var canChat: Bool {
+        guard connected else { return false }
+        return privateTargetID != nil || selectedChannel == currentChannel
+    }
     var visibleMessages: [ChatMessage] {
         messages.filter { $0.scope != "channel" || $0.channel == selectedChannel }
     }
@@ -246,7 +323,76 @@ extension PTTModifier {
         saveBookmarks()
     }
 
-    // MARK: - Settings, VAD & Devices
+    // MARK: - Deep Links (ts3server://)
+
+    func handleIncomingURL(_ url: URL) {
+        guard let link = ConnectionAddress.parseDeepLink(url) else { return }
+        pendingDeepLink = link
+        showConnection = true
+        NSApp.activate()
+        if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    // MARK: - Identity Import / Export
+
+    func refreshIdentitySummary() {
+        let saved = SecureStore.read("identity") ?? ""
+        let dict = callIdentityFFI(saved, using: coreIdentityInspect)
+        if dict?["ok"] as? Bool == true,
+            let uid = dict?["uid"] as? String,
+            let level = (dict?["level"] as? NSNumber)?.intValue
+        {
+            identitySummary = IdentitySummary(uid: uid, level: level)
+        } else {
+            identitySummary = nil
+        }
+    }
+
+    func importIdentity(from url: URL) throws {
+        guard !busy else { throw InputError("请先断开当前连接再导入身份") }
+        let content = try String(contentsOf: url, encoding: .utf8)
+        let dict = callIdentityFFI(content, using: coreIdentityImport)
+        guard dict?["ok"] as? Bool == true,
+            let serialized = dict?["identity"] as? String
+        else {
+            throw InputError(dict?["error"] as? String ?? "无法识别的身份文件")
+        }
+        guard SecureStore.save(serialized, account: "identity") else {
+            throw InputError("身份无法保存到钥匙串")
+        }
+        refreshIdentitySummary()
+    }
+
+    func exportIdentity(to url: URL) throws {
+        let saved = SecureStore.read("identity") ?? ""
+        let dict = callIdentityFFI(saved, using: coreIdentityExport)
+        guard dict?["ok"] as? Bool == true,
+            let ini = dict?["ini"] as? String,
+            let serialized = dict?["identity"] as? String
+        else {
+            throw InputError(dict?["error"] as? String ?? "导出身份失败")
+        }
+        if saved.isEmpty {
+            _ = SecureStore.save(serialized, account: "identity")
+        }
+        try Data(ini.utf8).write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        refreshIdentitySummary()
+    }
+
+    private func callIdentityFFI(
+        _ input: String, using fn: (UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>
+    ) -> [String: Any]? {
+        let pointer = input.withCString { fn($0) }
+        defer { coreFree(pointer) }
+        let data = Data(String(cString: pointer).utf8)
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    // MARK: - Settings, VAD, Notifications & Devices
 
     func persistTalkMode() {
         UserDefaults.standard.set(talkMode.rawValue, forKey: AppPreferences.talkModeKey)
@@ -279,6 +425,13 @@ extension PTTModifier {
         soundCuesEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: AppPreferences.soundCuesKey)
         if enabled { playCue("pttOn") }
+    }
+
+    func setNotificationsEnabled(_ enabled: Bool) {
+        guard notificationsEnabled != enabled else { return }
+        notificationsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: AppPreferences.notificationsKey)
+        if enabled { notifications.requestPermissionIfNeeded() }
     }
 
     func refreshMicrophonePermission() {
@@ -335,6 +488,11 @@ extension PTTModifier {
     func playCue(_ cue: String) {
         guard soundCuesEnabled, volume > 0 else { return }
         send(["op": "playCue", "cue": cue, "volume": volume])
+    }
+
+    private func notifyIfBackground(title: String, body: String) {
+        guard notificationsEnabled, !NSApp.isActive else { return }
+        notifications.post(title: title, body: body)
     }
 
     func refreshAudioDevices() {
@@ -410,7 +568,35 @@ extension PTTModifier {
         }
     }
 
-    // MARK: - Per-member volume & local mute
+    // MARK: - Per-member volume, DM & Poke
+
+    func startPrivateChat(with member: Member) {
+        guard member.id != ownID else { return }
+        privateTargetID = member.id
+        privateTargetName = member.name
+    }
+
+    func startPrivateChat(id: UInt16, name: String) {
+        guard id != ownID else { return }
+        privateTargetID = id
+        privateTargetName = name
+    }
+
+    func clearPrivateChat() {
+        privateTargetID = nil
+        privateTargetName = nil
+    }
+
+    func dismissPoke() {
+        pokeDismissTask?.cancel()
+        pokeDismissTask = nil
+        latestPoke = nil
+    }
+
+    func sendPoke(to clientID: UInt16, text: String) {
+        guard connected, clientID != ownID else { return }
+        send(["op": "poke", "client": clientID, "text": text])
+    }
 
     func memberVolume(for member: Member) -> Double {
         memberVolumes[member.persistentKey] ?? 1.0
@@ -462,6 +648,13 @@ extension PTTModifier {
         guard connected else { return }
         let activeIDs = Set(members.map(\.id))
         syncedClientVolumes = syncedClientVolumes.filter { activeIDs.contains($0.key) }
+        if let targetID = privateTargetID {
+            if let member = members.first(where: { $0.id == targetID }) {
+                if privateTargetName != member.name { privateTargetName = member.name }
+            } else {
+                clearPrivateChat()
+            }
+        }
         for member in members where member.id != ownID {
             let target = memberVolume(for: member)
             let synced = syncedClientVolumes[member.id]
@@ -559,10 +752,15 @@ extension PTTModifier {
 
     // MARK: - Connection & Audio
 
-    func connect(_ item: ServerBookmark, password: String = "") {
+    func connect(
+        _ item: ServerBookmark, password: String = "",
+        targetChannelName: String? = nil, targetChannelID: UInt64? = nil,
+        targetChannelPassword: String? = nil
+    ) {
         guard !busy else { return }
         do {
             let address = try ConnectionAddress.normalize(item.address)
+            if notificationsEnabled { notifications.requestPermissionIfNeeded() }
             channels = []
             members = []
             messages = []
@@ -570,6 +768,11 @@ extension PTTModifier {
             speakerTimes = [:]
             syncedClientVolumes = [:]
             previousChannelMembers = nil
+            pendingJoinChannelName = targetChannelName
+            pendingJoinChannelID = targetChannelID
+            pendingJoinChannelPassword = targetChannelPassword
+            clearPrivateChat()
+            dismissPoke()
             ownID = 0
             currentChannel = 0
             selectedChannel = nil
@@ -614,7 +817,11 @@ extension PTTModifier {
     }
     func sendChat(_ text: String) {
         guard canChat else { return }
-        send(["op": "chat", "text": text])
+        if let targetID = privateTargetID {
+            send(["op": "privateChat", "client": targetID, "text": text])
+        } else {
+            send(["op": "chat", "text": text])
+        }
     }
     func toggleMicrophone() {
         if microphoneEnabled {
@@ -705,6 +912,7 @@ extension PTTModifier {
     }
     func shutdown() {
         setInputMonitoring(false)
+        dismissPoke()
         microphoneEnabled = false
         holding = false
         vadSpeaking = false
@@ -744,10 +952,13 @@ extension PTTModifier {
     private func accept(_ event: [String: Any]) {
         switch event["type"] as? String {
         case "identity":
-            if let value = event["value"] as? String, !SecureStore.save(value, account: "identity")
-            {
-                error = "身份未能保存到钥匙串，请允许轻语访问钥匙串后再连接。"
-                disconnect()
+            if let value = event["value"] as? String {
+                if !SecureStore.save(value, account: "identity") {
+                    error = "身份未能保存到钥匙串，请允许轻语访问钥匙串后再连接。"
+                    disconnect()
+                } else {
+                    refreshIdentitySummary()
+                }
             }
         case "connected":
             status = .connected
@@ -770,11 +981,13 @@ extension PTTModifier {
             lastAudio = nil
             syncedClientVolumes = [:]
             previousChannelMembers = nil
+            clearPrivateChat()
             members = []
             channels = []
             speaking = []
             speakerTimes = [:]
             playCue("disconnected")
+            notifyIfBackground(title: serverName, body: "连接中断，正在重连")
         case "disconnected":
             status = .offline
             statusDetail = "已断开连接"
@@ -785,6 +998,10 @@ extension PTTModifier {
             activeBookmark = nil
             syncedClientVolumes = [:]
             previousChannelMembers = nil
+            pendingJoinChannelName = nil
+            pendingJoinChannelID = nil
+            pendingJoinChannelPassword = nil
+            clearPrivateChat()
             members = []
             channels = []
             currentChannel = 0
@@ -836,17 +1053,76 @@ extension PTTModifier {
                             sender: "服务器", text: s.welcome, channel: 0, scope: "system",
                             outgoing: false))
                 }
+                if let targetID = pendingJoinChannelID {
+                    let pwd = pendingJoinChannelPassword ?? ""
+                    pendingJoinChannelID = nil
+                    pendingJoinChannelName = nil
+                    pendingJoinChannelPassword = nil
+                    if s.channels.contains(where: { $0.id == targetID }),
+                        targetID != s.currentChannel
+                    {
+                        join(channel: targetID, password: pwd)
+                    }
+                } else if let targetName = pendingJoinChannelName {
+                    let pwd = pendingJoinChannelPassword ?? ""
+                    pendingJoinChannelID = nil
+                    pendingJoinChannelName = nil
+                    pendingJoinChannelPassword = nil
+                    if let matched = s.channels.first(where: {
+                        $0.name.caseInsensitiveCompare(targetName) == .orderedSame
+                    }), matched.id != s.currentChannel {
+                        join(channel: matched.id, password: pwd)
+                    }
+                }
             }
         case "chat":
             guard let text = event["text"] as? String, let sender = event["sender"] as? String
             else { return }
+            let scope = event["scope"] as? String ?? "channel"
+            let outgoing = event["outgoing"] as? Bool ?? false
+            let clientID = (event["client"] as? NSNumber)?.uint16Value
+            let recipient = event["recipient"] as? String
             messages.append(
                 ChatMessage(
                     sender: sender, text: text,
                     channel: (event["channel"] as? NSNumber)?.uint64Value ?? 0,
-                    scope: event["scope"] as? String ?? "channel",
-                    outgoing: event["outgoing"] as? Bool ?? false))
+                    scope: scope, outgoing: outgoing,
+                    clientID: clientID, recipient: recipient))
             if messages.count > 500 { messages.removeFirst(messages.count - 500) }
+            if scope == "private" && !outgoing {
+                playCue("poke")
+                notifyIfBackground(title: sender, body: text)
+            }
+        case "poke":
+            guard let sender = event["sender"] as? String else { return }
+            let text = event["text"] as? String ?? ""
+            let clientID = (event["client"] as? NSNumber)?.uint16Value ?? 0
+            let displayText = text.isEmpty ? "戳了你一下" : text
+            messages.append(
+                ChatMessage(
+                    sender: sender, text: displayText, channel: 0, scope: "poke",
+                    outgoing: false, clientID: clientID))
+            if messages.count > 500 { messages.removeFirst(messages.count - 500) }
+            playCue("poke")
+            notifyIfBackground(title: "\(sender) 戳了你", body: displayText)
+            let notice = PokeNotice(sender: sender, clientID: clientID, text: displayText)
+            latestPoke = notice
+            pokeDismissTask?.cancel()
+            pokeDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard !Task.isCancelled, self?.latestPoke?.id == notice.id else { return }
+                self?.latestPoke = nil
+            }
+        case "pokeSent":
+            if let target = event["target"] as? String {
+                let text = event["text"] as? String ?? ""
+                let body = text.isEmpty ? "戳了 \(target) 一下" : "戳了 \(target)：\(text)"
+                messages.append(
+                    ChatMessage(
+                        sender: "你", text: body, channel: 0, scope: "poke",
+                        outgoing: true))
+                if messages.count > 500 { messages.removeFirst(messages.count - 500) }
+            }
         case "talkPermission":
             let allowed = event["allowed"] as? Bool ?? false
             if canSendAudio != allowed { canSendAudio = allowed }

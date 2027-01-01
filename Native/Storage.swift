@@ -222,6 +222,7 @@ enum AppPreferences {
     static let memberVolumesKey = "settings.memberVolumes"
     static let vadThresholdKey = "settings.vadThreshold"
     static let soundCuesKey = "settings.soundCues"
+    static let notificationsKey = "settings.notifications"
 
     static func clampVolume(_ value: Double) -> Double {
         guard value.isFinite else { return 1.0 }
@@ -246,6 +247,45 @@ struct ChatMessage: Identifiable {
     let channel: UInt64
     let scope: String
     let outgoing: Bool
+    let clientID: UInt16?
+    let recipient: String?
+
+    init(
+        sender: String, text: String, channel: UInt64, scope: String, outgoing: Bool,
+        clientID: UInt16? = nil, recipient: String? = nil
+    ) {
+        self.sender = sender
+        self.text = text
+        self.channel = channel
+        self.scope = scope
+        self.outgoing = outgoing
+        self.clientID = clientID
+        self.recipient = recipient
+    }
+}
+struct PokeNotice: Identifiable, Equatable {
+    let id = UUID()
+    let sender: String
+    let clientID: UInt16
+    let text: String
+}
+struct IdentitySummary: Equatable {
+    let uid: String
+    let level: Int
+
+    var shortUID: String {
+        guard uid.count > 16 else { return uid }
+        return "\(uid.prefix(8))…\(uid.suffix(6))"
+    }
+}
+struct DeepLinkRequest: Equatable {
+    let name: String
+    let address: String
+    let nickname: String
+    let password: String
+    let channelName: String?
+    let channelID: UInt64?
+    let channelPassword: String?
 }
 struct Snapshot: Decodable {
     let server: String
@@ -331,6 +371,32 @@ struct ConnectionAddress {
         }
         if parts.count > 2 { return "[\(text)]:9987" }
         return text
+    }
+
+    static func parseDeepLink(_ url: URL) -> DeepLinkRequest? {
+        guard url.scheme?.lowercased() == "ts3server",
+            let address = try? normalize(url.absoluteString),
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return nil }
+        func query(_ name: String) -> String? {
+            components.queryItems?.first(where: { $0.name.lowercased() == name })?.value
+        }
+        let nickname = query("nickname")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let password = query("password") ?? ""
+        let bookmarkName =
+            query("addbookmark")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let channelName = query("channel")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let channelID = query("cid").flatMap { UInt64($0) }
+        let channelPassword = query("channelpassword")
+        return DeepLinkRequest(
+            name: bookmarkName,
+            address: address,
+            nickname: nickname,
+            password: password,
+            channelName: channelName?.isEmpty == false ? channelName : nil,
+            channelID: channelID,
+            channelPassword: channelPassword?.isEmpty == false ? channelPassword : nil
+        )
     }
 }
 struct InputError: LocalizedError {

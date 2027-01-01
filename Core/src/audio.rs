@@ -74,6 +74,7 @@ pub enum SoundCue {
     DeafenOff,
     Connected,
     Disconnected,
+    Poke,
 }
 
 impl SoundCue {
@@ -88,6 +89,7 @@ impl SoundCue {
             "deafenOff" => Some(Self::DeafenOff),
             "connected" => Some(Self::Connected),
             "disconnected" => Some(Self::Disconnected),
+            "poke" => Some(Self::Poke),
             _ => None,
         }
     }
@@ -117,6 +119,11 @@ impl SoundCue {
             Self::Disconnected => {
                 render_glide(392.0, 311.13, ms_samples(108), 0.075, ms_samples(18))
             }
+            Self::Poke => concat_cues(&[
+                render_glide(783.99, 783.99, ms_samples(48), 0.08, ms_samples(10)),
+                vec![0.0; ms_samples(24)],
+                render_glide(1046.50, 1046.50, ms_samples(72), 0.08, ms_samples(14)),
+            ]),
         }
     }
 }
@@ -1180,6 +1187,7 @@ mod tests {
             "deafenOff",
             "connected",
             "disconnected",
+            "poke",
             "testOutput",
         ] {
             let cue = SoundCue::from_name(name).expect("valid cue name");

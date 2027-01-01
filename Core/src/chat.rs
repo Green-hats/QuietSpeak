@@ -7,6 +7,9 @@ pub(crate) struct PendingChat {
     pub channel: u64,
     pub nickname: String,
     pub own: u16,
+    pub scope: &'static str,
+    pub target_client: Option<u16>,
+    pub target_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -26,8 +29,16 @@ impl ChatDelivery {
     pub fn complete(&mut self, handle: MessageHandle, succeeded: bool) -> Option<Value> {
         let chat = self.pending.remove(&handle)?;
         succeeded.then(|| {
-            json!({"type":"chat","sender":chat.nickname,"client":chat.own,"text":chat.text,
-                "channel":chat.channel,"scope":"channel","outgoing":true})
+            json!({
+                "type": "chat",
+                "sender": chat.nickname,
+                "client": chat.target_client.unwrap_or(chat.own),
+                "recipient": chat.target_name,
+                "text": chat.text,
+                "channel": chat.channel,
+                "scope": chat.scope,
+                "outgoing": true
+            })
         })
     }
 }
@@ -42,10 +53,21 @@ pub(crate) fn notification(event: Event, own: Option<ClientId>, channel: u64) ->
         return None;
     };
     let outgoing = own == Some(invoker.id);
-    // Our channel sends are displayed by their successful command result. TS3
-    // can also echo them, before or after that result. Ignore only this echo;
+    if matches!(target, MessageTarget::Poke(_)) {
+        if outgoing {
+            return None;
+        }
+        return Some(json!({
+            "type": "poke",
+            "sender": invoker.name,
+            "client": invoker.id.0,
+            "text": message
+        }));
+    }
+    // Our channel & private sends are displayed by their successful command result.
+    // TS3 can also echo them before or after that result. Ignore only our own echo;
     // distinct sends retain their individual handles, even with identical text.
-    if outgoing && target == MessageTarget::Channel {
+    if outgoing && matches!(target, MessageTarget::Channel | MessageTarget::Client(_)) {
         return None;
     }
     let scope = match target {
@@ -53,10 +75,15 @@ pub(crate) fn notification(event: Event, own: Option<ClientId>, channel: u64) ->
         MessageTarget::Server => "server",
         _ => "private",
     };
-    Some(
-        json!({"type":"chat","sender":invoker.name,"client":invoker.id.0,"text":message,
-        "channel":channel,"scope":scope,"outgoing":outgoing}),
-    )
+    Some(json!({
+        "type": "chat",
+        "sender": invoker.name,
+        "client": invoker.id.0,
+        "text": message,
+        "channel": channel,
+        "scope": scope,
+        "outgoing": outgoing
+    }))
 }
 
 #[cfg(test)]
@@ -73,6 +100,9 @@ mod tests {
             channel: CHANNEL,
             nickname: "测试用户".into(),
             own: OWN.0,
+            scope: "channel",
+            target_client: None,
+            target_name: None,
         }
     }
 
@@ -174,14 +204,56 @@ mod tests {
     }
 
     #[test]
-    fn server_and_private_messages_keep_their_scope() {
-        for (target, scope) in [
-            (MessageTarget::Server, "server"),
-            (MessageTarget::Client(ClientId(8)), "private"),
-        ] {
-            let message = notification(incoming(OWN, target), Some(OWN), CHANNEL).unwrap();
-            assert_eq!(message["scope"], scope);
-            assert_eq!(message["outgoing"], true);
-        }
+    fn server_private_and_poke_messages_keep_their_scope() {
+        let server =
+            notification(incoming(OWN, MessageTarget::Server), Some(OWN), CHANNEL).unwrap();
+        assert_eq!(server["scope"], "server");
+        assert_eq!(server["outgoing"], true);
+
+        // Outgoing private echo is suppressed because ChatDelivery emits it with recipient.
+        assert!(notification(
+            incoming(OWN, MessageTarget::Client(ClientId(8))),
+            Some(OWN),
+            CHANNEL
+        )
+        .is_none());
+
+        let incoming_dm = notification(
+            incoming(ClientId(8), MessageTarget::Client(OWN)),
+            Some(OWN),
+            CHANNEL,
+        )
+        .unwrap();
+        assert_eq!(incoming_dm["scope"], "private");
+        assert_eq!(incoming_dm["outgoing"], false);
+        assert_eq!(incoming_dm["client"], 8);
+
+        let mut delivery = ChatDelivery::default();
+        delivery.track(
+            MessageHandle(9),
+            PendingChat {
+                text: "私聊内容".into(),
+                channel: CHANNEL,
+                nickname: "你".into(),
+                own: OWN.0,
+                scope: "private",
+                target_client: Some(8),
+                target_name: Some("Alice".into()),
+            },
+        );
+        let outgoing_dm = delivery.complete(MessageHandle(9), true).unwrap();
+        assert_eq!(outgoing_dm["scope"], "private");
+        assert_eq!(outgoing_dm["recipient"], "Alice");
+        assert_eq!(outgoing_dm["client"], 8);
+
+        let poke = notification(
+            incoming(ClientId(8), MessageTarget::Poke(OWN)),
+            Some(OWN),
+            CHANNEL,
+        )
+        .unwrap();
+        assert_eq!(poke["type"], "poke");
+        assert_eq!(poke["client"], 8);
+        assert_eq!(poke["text"], "同一句话");
     }
 }

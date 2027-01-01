@@ -8,7 +8,7 @@
 
 Connect to your TeamSpeak 3 server, browse channels, talk and send messages.
 
-[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#quick-start) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.3.0-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
+[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#quick-start) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.4.0-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
 
 [简体中文](README.md) · [**English**](README.en.md)
 
@@ -31,14 +31,14 @@ Captured from a native window with fictional servers, members and messages.
 | Native interface | SwiftUI / AppKit, collapsible sidebars and dark appearance; Liquid Glass on newer systems, Material on older systems |
 | Servers and channels | TS3 connection, SRV / TSDNS discovery, reconnection, bookmarks, channel tree and protected channels |
 | Voice | Opus, speaker mixing, push-to-talk (custom & global) / voice activation (VAD level meter) / continuous mode, subtle sound cues, per-user volume & local mute, device selection & auto-recovery |
-| Messages | Send and receive channel messages; receive server and private messages |
-| macOS integration | Menu bar controls, speaker test, UserDefaults bookmarks and Keychain identity / remembered passwords |
+| Messages | Send and receive channel messages, direct messages, pokes, and server messages |
+| macOS integration | Live status menu bar, background notifications, `ts3server://` URL handling, TS3 `.ini` identity import/export, speaker test, and Keychain storage |
 
-Current version: **0.3.0**, with a Simplified Chinese UI. [Release notes and checksums](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.3.0).
+Current version: **0.4.0**, with a Simplified Chinese UI. [Release notes and checksums](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.4.0).
 
 ## Quick start
 
-Download: [Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.3.0/QuietSpeak-0.3.0-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.3.0/QuietSpeak-0.3.0-macOS-x86_64.dmg). Open the DMG, drag `QuietSpeak.app` into Applications and open it. Requires macOS 14+.
+Download: [Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.4.0/QuietSpeak-0.4.0-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.4.0/QuietSpeak-0.4.0-macOS-x86_64.dmg). Open the DMG, drag `QuietSpeak.app` into Applications and open it. Requires macOS 14+.
 
 Building from source also requires Xcode Command Line Tools (including `swift-format`), Rust, CMake and Python 3.9+. Xcode 26+ is recommended for Liquid Glass. Rust 1.101.0 is pinned in `rust-toolchain.toml`.
 
@@ -71,7 +71,7 @@ Swift manages the native UI; Rust / Tokio handles the protocol and audio. C ABI 
 
 ## Limitations and troubleshooting
 
-- Voice supports OpusVoice / OpusMusic only. Echo cancellation, private-message sending, file transfer, permission management and identity import are not implemented.
+- Voice supports OpusVoice / OpusMusic only. Echo cancellation, file transfer and server permission management are not implemented.
 - Global push-to-talk requires granting macOS Input Monitoring permission in System Settings.
 - Apple Silicon has been validated locally; Intel hardware, additional macOS versions and two-endpoint voice calls need further validation.
 

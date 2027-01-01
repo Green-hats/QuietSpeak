@@ -52,9 +52,16 @@ private struct AppSheetsAndAlertsHost: View {
 
     var body: some View {
         Color.clear
-            .sheet(isPresented: $client.showConnection) {
-                ConnectionSheet(bookmark: client.selectedServer, isNew: false)
-                    .environmentObject(client)
+            .sheet(
+                isPresented: $client.showConnection,
+                onDismiss: { client.pendingDeepLink = nil }
+            ) {
+                ConnectionSheet(
+                    bookmark: client.pendingDeepLink == nil ? client.selectedServer : nil,
+                    isNew: client.pendingDeepLink != nil,
+                    deepLink: client.pendingDeepLink
+                )
+                .environmentObject(client)
             }
             .sheet(isPresented: $client.showSettings) {
                 SettingsSheet().environmentObject(client)
@@ -296,6 +303,8 @@ private struct DetailWorkspaceView: View {
     @State private var chatDraft = ""
     @State private var lockedChannel: Channel?
     @State private var channelPassword = ""
+    @State private var pokeTarget: Member?
+    @State private var pokeDraft = ""
 
     var body: some View {
         conversation
@@ -370,6 +379,32 @@ private struct DetailWorkspaceView: View {
             } message: {
                 Text("加入 \(lockedChannel?.name ?? "")")
             }
+            .alert(
+                "戳一下 \(pokeTarget?.name ?? "")",
+                isPresented: Binding(
+                    get: { pokeTarget != nil },
+                    set: {
+                        if !$0 {
+                            pokeTarget = nil
+                            pokeDraft = ""
+                        }
+                    })
+            ) {
+                TextField("附言（可选）", text: $pokeDraft)
+                Button("发送") {
+                    if let target = pokeTarget {
+                        client.sendPoke(
+                            to: target.id,
+                            text: pokeDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    pokeTarget = nil
+                    pokeDraft = ""
+                }
+                Button("取消", role: .cancel) {
+                    pokeTarget = nil
+                    pokeDraft = ""
+                }
+            }
     }
 
     private func join(_ channel: Channel) {
@@ -407,7 +442,12 @@ private struct DetailWorkspaceView: View {
                                         || member.id == client.ownID && client.transmitting,
                                     volume: client.memberVolume(for: member),
                                     onVolumeChange: { client.setMemberVolume($0, for: member) },
-                                    onToggleMute: { client.toggleMemberLocalMute(member) }
+                                    onToggleMute: { client.toggleMemberLocalMute(member) },
+                                    onPrivateChat: { client.startPrivateChat(with: member) },
+                                    onPoke: {
+                                        pokeDraft = ""
+                                        pokeTarget = member
+                                    }
                                 )
                             }
                         }
@@ -478,6 +518,40 @@ private struct VoiceDockView: View {
                     .padding(.vertical, 8)
                     .warningGlassSurface()
                     .morphingGlassID("audioWarning", in: voiceGlassNamespace)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
+
+                if let poke = client.latestPoke {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hand.tap.fill")
+                            .foregroundStyle(Palette.brand)
+                        Text("\(poke.sender)：\(poke.text)")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        if poke.clientID != 0 {
+                            Button("回复") {
+                                client.startPrivateChat(id: poke.clientID, name: poke.sender)
+                                client.dismissPoke()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Palette.brand)
+                        }
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) { client.dismissPoke() }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .warningGlassSurface()
+                    .morphingGlassID("pokeBanner", in: voiceGlassNamespace)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
 
@@ -595,6 +669,7 @@ private struct VoiceDockView: View {
         }
         .frame(maxWidth: .infinity)
         .animation(.smooth(duration: 0.22), value: client.audioWarning != nil)
+        .animation(.smooth(duration: 0.22), value: client.latestPoke?.id)
         .animation(.smooth(duration: 0.22), value: client.talkMode)
         .animation(.smooth(duration: 0.16), value: client.transmitting)
     }
@@ -627,6 +702,8 @@ struct MemberPill: View {
     let volume: Double
     let onVolumeChange: (Double) -> Void
     let onToggleMute: () -> Void
+    let onPrivateChat: () -> Void
+    let onPoke: () -> Void
     @State private var showVolume = false
     @State private var hovered = false
 
@@ -730,11 +807,34 @@ struct MemberPill: View {
                             .tint(.primary)
                             .disabled(abs(volume - 1.0) < 0.01)
                         }
+                        Divider()
+                        HStack(spacing: 8) {
+                            Button("私信") {
+                                showVolume = false
+                                onPrivateChat()
+                            }
+                            .controlSize(.small)
+                            .tint(.primary)
+                            Spacer()
+                            Button("戳一下") {
+                                showVolume = false
+                                onPoke()
+                            }
+                            .controlSize(.small)
+                            .tint(.primary)
+                        }
                     }
                     .padding(14)
                     .frame(width: 216)
                 }
                 .contextMenu {
+                    Button("私信") {
+                        onPrivateChat()
+                    }
+                    Button("戳一下…") {
+                        onPoke()
+                    }
+                    Divider()
                     Button(localMuted ? "取消静音" : "静音") {
                         onToggleMute()
                     }
@@ -783,13 +883,45 @@ struct ChatPane: View {
                                     HStack(spacing: 8) {
                                         Text(message.sender)
                                             .font(.subheadline.weight(.semibold))
-                                        if message.scope == "server" || message.scope == "private" {
-                                            Text(message.scope == "server" ? "服务器消息" : "私信")
+                                        if message.scope == "server" || message.scope == "private"
+                                            || message.scope == "poke"
+                                        {
+                                            let badgeText: String =
+                                                switch message.scope {
+                                                case "server": "服务器"
+                                                case "poke": "戳一下"
+                                                default:
+                                                    if message.outgoing,
+                                                        let recipient = message.recipient
+                                                    {
+                                                        "私信 → \(recipient)"
+                                                    } else {
+                                                        "私信"
+                                                    }
+                                                }
+                                            if message.scope == "private", !message.outgoing,
+                                                let cid = message.clientID
+                                            {
+                                                Button(badgeText) {
+                                                    client.startPrivateChat(
+                                                        id: cid, name: message.sender)
+                                                }
+                                                .buttonStyle(.plain)
                                                 .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(Palette.brand)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 1)
-                                                .background(.quaternary.opacity(0.6), in: Capsule())
+                                                .background(
+                                                    Palette.accent.opacity(0.14), in: Capsule())
+                                            } else {
+                                                Text(badgeText)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(
+                                                        .quaternary.opacity(0.6), in: Capsule())
+                                            }
                                         }
                                         Text(message.time, style: .time)
                                             .font(.caption2)
@@ -820,9 +952,31 @@ struct ChatPane: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
+            if let targetName = client.privateTargetName, client.privateTargetID != nil {
+                HStack(spacing: 6) {
+                    Text("私信 · \(targetName)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Palette.brand)
+                        .lineLimit(1)
+                    Button {
+                        client.clearPrivateChat()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切回频道聊天")
+                    Spacer()
+                }
+                .padding(.horizontal, 26)
+                .padding(.bottom, 6)
+            }
             HStack(alignment: .bottom, spacing: 10) {
                 TextField(
-                    client.canChat ? "发送消息…" : "加入频道后发送消息", text: $draft, axis: .vertical
+                    client.privateTargetName.map { "发私信给 \($0)…" }
+                        ?? (client.canChat ? "发送消息…" : "加入频道后发送消息"),
+                    text: $draft, axis: .vertical
                 )
                 .lineLimit(1...4)
                 .textFieldStyle(.plain)

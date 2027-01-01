@@ -12,7 +12,7 @@ xcrun swiftc -parse-as-library -swift-version 5 -O -module-cache-path "$BUILD_RO
   "$CARGO_TARGET_DIR/release/libquietspeak_core.a" \
   -framework SwiftUI -framework AppKit -framework AVFoundation -framework Security \
   -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework SystemConfiguration \
-  -lresolv -o "$APP_PATH/Contents/MacOS/QuietSpeak"
+  -framework UserNotifications -lresolv -o "$APP_PATH/Contents/MacOS/QuietSpeak"
 cp "$PROJECT_ROOT/Resources/Info.plist" "$APP_PATH/Contents/Info.plist"
 xcrun swiftc -parse-as-library -module-cache-path "$BUILD_ROOT/swift-cache" \
   "$PROJECT_ROOT/Native/BrandMark.swift" "$PROJECT_ROOT/Scripts/make-icon.swift" \

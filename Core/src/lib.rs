@@ -58,6 +58,14 @@ enum Command {
     Chat {
         text: String,
     },
+    PrivateChat {
+        client: u16,
+        text: String,
+    },
+    Poke {
+        client: u16,
+        text: String,
+    },
     Audio {
         microphone: bool,
         deafened: bool,
@@ -321,6 +329,124 @@ pub unsafe extern "C" fn qs_free_string(value: *mut c_char) {
     }
 }
 
+fn c_json(value: Value) -> *mut c_char {
+    CString::new(serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()))
+        .unwrap()
+        .into_raw()
+}
+
+fn parse_identity_input(raw: &str) -> Result<Identity> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("身份内容为空"));
+    }
+    if let Ok(id) = serde_json::from_str::<Identity>(trimmed) {
+        return Ok(id);
+    }
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("identity") {
+                let candidate = value.trim().trim_matches('"').trim_matches('\'').trim();
+                if let Ok(id) = Identity::new_from_str(candidate) {
+                    return Ok(id);
+                }
+            }
+        }
+    }
+    Identity::new_from_str(trimmed)
+        .map_err(|_| anyhow!("无法识别的身份文件，支持 TS3 .ini 或轻语身份备份"))
+}
+
+fn export_identity_ini(identity: &Identity) -> String {
+    format!(
+        "[Identity]\nid=QuietSpeak\nidentity=\"{}V{}\"\nnickname=QuietSpeak\n",
+        identity.counter(),
+        identity.key().to_ts_obfuscated()
+    )
+}
+
+/// Inspects a saved JSON identity string and returns its UID and security level.
+///
+/// # Safety
+/// `saved` must be null or a readable NUL-terminated UTF-8 C string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn qs_identity_inspect(saved: *const c_char) -> *mut c_char {
+    let text = if saved.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(saved).to_str().unwrap_or("")
+    };
+    if text.trim().is_empty() {
+        return c_json(json!({"ok": false}));
+    }
+    match serde_json::from_str::<Identity>(text) {
+        Ok(id) => c_json(json!({
+            "ok": true,
+            "uid": id.key().to_pub().get_uid(),
+            "level": id.level()
+        })),
+        Err(_) => c_json(json!({"ok": false})),
+    }
+}
+
+/// Imports an identity from a TS3 `.ini`, raw identity string, or QuietSpeak JSON backup.
+///
+/// # Safety
+/// `raw` must be null or a readable NUL-terminated UTF-8 C string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn qs_identity_import(raw: *const c_char) -> *mut c_char {
+    let text = if raw.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(raw).to_str().unwrap_or("")
+    };
+    match parse_identity_input(text) {
+        Ok(id) => match serde_json::to_string(&id) {
+            Ok(serialized) => c_json(json!({
+                "ok": true,
+                "identity": serialized,
+                "uid": id.key().to_pub().get_uid(),
+                "level": id.level()
+            })),
+            Err(e) => c_json(json!({"ok": false, "error": e.to_string()})),
+        },
+        Err(e) => c_json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+/// Exports a saved identity (or creates one if empty) in official TS3 `.ini` format.
+///
+/// # Safety
+/// `saved` must be null or a readable NUL-terminated UTF-8 C string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn qs_identity_export(saved: *const c_char) -> *mut c_char {
+    let text = if saved.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(saved).to_str().unwrap_or("")
+    };
+    let identity = if text.trim().is_empty() {
+        Identity::create()
+    } else {
+        match serde_json::from_str::<Identity>(text) {
+            Ok(id) => id,
+            Err(_) => return c_json(json!({"ok": false, "error": "当前身份无法读取"})),
+        }
+    };
+    let serialized = match serde_json::to_string(&identity) {
+        Ok(s) => s,
+        Err(e) => return c_json(json!({"ok": false, "error": e.to_string()})),
+    };
+    c_json(json!({
+        "ok": true,
+        "ini": export_identity_ini(&identity),
+        "identity": serialized,
+        "uid": identity.key().to_pub().get_uid(),
+        "level": identity.level()
+    }))
+}
+
 async fn session(
     address: String,
     nickname: String,
@@ -433,9 +559,52 @@ async fn session(
                             if text.trim().is_empty() || text.len()>1024 { return Err(anyhow!("消息需要在 1–1024 字节以内")); }
                             let s = con.get_state()?;
                             let own = s.clients.get(&s.own_client).context("尚未连接")?;
-                            let chat = PendingChat{text:text.clone(),channel:own.channel.0,nickname:own.name.clone(),own:own.id.0};
+                            let chat = PendingChat{
+                                text:text.clone(),
+                                channel:own.channel.0,
+                                nickname:own.name.clone(),
+                                own:own.id.0,
+                                scope:"channel",
+                                target_client:None,
+                                target_name:None,
+                            };
                             let handle = s.send_message(MessageTarget::Channel,&text).send_with_result(&mut con)?;
                             chat_delivery.track(handle,chat);
+                            Ok(())
+                        })();
+                        if let Err(e) = result { emit(json!({"type":"error","message":e.to_string()})); }
+                    },
+                    Command::PrivateChat{client, text} => {
+                        let result: Result<()> = (|| {
+                            if text.trim().is_empty() || text.len()>1024 { return Err(anyhow!("消息需要在 1–1024 字节以内")); }
+                            let s = con.get_state()?;
+                            let own = s.clients.get(&s.own_client).context("尚未连接")?;
+                            let target_id = ClientId(client);
+                            let target_name = s.clients.get(&target_id).map(|c| c.name.clone()).unwrap_or_else(|| format!("#{client}"));
+                            let chat = PendingChat{
+                                text:text.clone(),
+                                channel:own.channel.0,
+                                nickname:own.name.clone(),
+                                own:own.id.0,
+                                scope:"private",
+                                target_client:Some(client),
+                                target_name:Some(target_name),
+                            };
+                            let handle = s.send_message(MessageTarget::Client(target_id), &text).send_with_result(&mut con)?;
+                            chat_delivery.track(handle, chat);
+                            Ok(())
+                        })();
+                        if let Err(e) = result { emit(json!({"type":"error","message":e.to_string()})); }
+                    },
+                    Command::Poke{client, text} => {
+                        let result: Result<()> = (|| {
+                            if text.len() > 100 { return Err(anyhow!("戳一下附言需在 100 字节以内")); }
+                            let s = con.get_state()?;
+                            let target_id = ClientId(client);
+                            let target = s.clients.get(&target_id).context("该成员已离线")?;
+                            let target_name = target.name.clone();
+                            target.poke(&text).send_with_result(&mut con)?;
+                            emit(json!({"type":"pokeSent","target":target_name,"text":text}));
                             Ok(())
                         })();
                         if let Err(e) = result { emit(json!({"type":"error","message":e.to_string()})); }
@@ -749,6 +918,13 @@ mod tests {
             r#"{"op":"clientVolume","client":7,"volume":1.5}"#
         )
         .is_ok());
+        assert!(serde_json::from_str::<Command>(
+            r#"{"op":"privateChat","client":7,"text":"你好"}"#
+        )
+        .is_ok());
+        assert!(
+            serde_json::from_str::<Command>(r#"{"op":"poke","client":7,"text":"来开黑"}"#).is_ok()
+        );
         emit(json!({"type":"test","text":"你好"}));
         let p = qs_poll();
         let text = unsafe { CStr::from_ptr(p).to_str().unwrap().to_owned() };
@@ -782,5 +958,18 @@ mod tests {
                 .contains("密码")
         );
         assert_eq!(friendly_error_text("连接超时"), "连接超时");
+    }
+    #[test]
+    fn identity_ini_export_and_import_preserve_uid_and_level() {
+        let original = Identity::create();
+        let ini = export_identity_ini(&original);
+        assert!(ini.contains("[Identity]"));
+        let imported = parse_identity_input(&ini.replace('\n', "\r\n")).unwrap();
+        assert_eq!(
+            imported.key().to_pub().get_uid(),
+            original.key().to_pub().get_uid()
+        );
+        assert_eq!(imported.level(), original.level());
+        assert!(parse_identity_input("not a valid key").is_err());
     }
 }

@@ -1,11 +1,13 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ConnectionSheet: View {
     @EnvironmentObject var client: ClientModel
     @Environment(\.dismiss) private var dismiss
     let bookmark: ServerBookmark?
     let isNew: Bool
+    var deepLink: DeepLinkRequest? = nil
     @State private var name = ""
     @State private var address = ""
     @State private var nickname = ""
@@ -60,12 +62,22 @@ struct ConnectionSheet: View {
         .frame(width: 440)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear {
-            name = bookmark?.name ?? ""
-            address = bookmark?.address ?? ""
-            nickname = bookmark?.nickname ?? "Guest"
-            if let bookmark, let stored = SecureStore.read("password-\(bookmark.id)") {
-                password = stored
-                remember = true
+            if let deepLink {
+                name = deepLink.name
+                address = deepLink.address
+                nickname =
+                    deepLink.nickname.isEmpty
+                    ? (client.selectedServer?.nickname ?? "Guest") : deepLink.nickname
+                password = deepLink.password
+                remember = false
+            } else {
+                name = bookmark?.name ?? ""
+                address = bookmark?.address ?? ""
+                nickname = bookmark?.nickname ?? "Guest"
+                if let bookmark, let stored = SecureStore.read("password-\(bookmark.id)") {
+                    password = stored
+                    remember = true
+                }
             }
             addressFocused = true
         }
@@ -76,7 +88,13 @@ struct ConnectionSheet: View {
             let item = try client.saveBookmark(
                 id: isNew ? nil : bookmark?.id, name: name, address: address, nickname: nickname,
                 password: password, rememberPassword: remember)
-            if connect { client.connect(item, password: password) }
+            if connect {
+                client.connect(
+                    item, password: password,
+                    targetChannelName: deepLink?.channelName,
+                    targetChannelID: deepLink?.channelID,
+                    targetChannelPassword: deepLink?.channelPassword)
+            }
             dismiss()
         } catch { validation = error.localizedDescription }
     }
@@ -85,6 +103,7 @@ struct ConnectionSheet: View {
 struct SettingsSheet: View {
     @EnvironmentObject var client: ClientModel
     @Environment(\.dismiss) private var dismiss
+    @State private var identityError: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -157,6 +176,14 @@ struct SettingsSheet: View {
                         isOn: Binding(
                             get: { client.soundCuesEnabled },
                             set: { client.setSoundCuesEnabled($0) }
+                        )
+                    )
+
+                    Toggle(
+                        "后台通知",
+                        isOn: Binding(
+                            get: { client.notificationsEnabled },
+                            set: { client.setNotificationsEnabled($0) }
                         )
                     )
                 }
@@ -242,7 +269,36 @@ struct SettingsSheet: View {
                     }
                 }
 
-                if let warning = client.audioWarning {
+                Section("身份") {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text(client.identitySummary?.shortUID ?? "未创建")
+                                .font(.callout.monospaced())
+                                .foregroundStyle(
+                                    client.identitySummary == nil ? .secondary : .primary
+                                )
+                                .lineLimit(1)
+                            if let level = client.identitySummary?.level {
+                                Text("Lv.\(level)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.quaternary.opacity(0.6), in: Capsule())
+                            }
+                        }
+                        Spacer()
+                        Button("导入…") { importIdentity() }
+                            .controlSize(.small)
+                            .tint(.primary)
+                            .disabled(client.busy)
+                        Button("导出…") { exportIdentity() }
+                            .controlSize(.small)
+                            .tint(.primary)
+                    }
+                }
+
+                if let warning = identityError ?? client.audioWarning {
                     Section {
                         Label(warning, systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
@@ -280,9 +336,11 @@ struct SettingsSheet: View {
         .frame(width: 440)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear {
+            identityError = nil
             client.refreshAudioDevices()
             client.refreshInputMonitoringPermission()
             client.refreshMicrophonePermission()
+            client.refreshIdentitySummary()
             client.setInputMonitoring(client.talkMode == .voiceActivity)
         }
         .onDisappear {
@@ -296,6 +354,37 @@ struct SettingsSheet: View {
             return "系统默认"
         }
         return "系统默认（\(name)）"
+    }
+
+    private func importIdentity() {
+        identityError = nil
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.plainText, .json]
+        if let ini = UTType(filenameExtension: "ini") { types.insert(ini, at: 0) }
+        panel.allowedContentTypes = types
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try client.importIdentity(from: url)
+        } catch {
+            identityError = error.localizedDescription
+        }
+    }
+
+    private func exportIdentity() {
+        identityError = nil
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "QuietSpeak-identity.ini"
+        if let ini = UTType(filenameExtension: "ini") {
+            panel.allowedContentTypes = [ini]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try client.exportIdentity(to: url)
+        } catch {
+            identityError = error.localizedDescription
+        }
     }
 }
 

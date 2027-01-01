@@ -71,6 +71,19 @@ import Foundation
         assert(AppPreferences.clampVadThreshold(1.2) == 0.95)
         assert(AppPreferences.clampVadThreshold(.nan) == 0.35)
 
+        let link = ConnectionAddress.parseDeepLink(
+            URL(
+                string:
+                    "ts3server://example.com?port=3918&nickname=Greenhats&password=secret&channel=Minecraft&addbookmark=MyServer"
+            )!)!
+        assert(link.address == "example.com:3918")
+        assert(link.nickname == "Greenhats" && link.password == "secret")
+        assert(link.channelName == "Minecraft" && link.name == "MyServer")
+        assert(ConnectionAddress.parseDeepLink(URL(string: "https://example.com")!) == nil)
+
+        let idSummary = IdentitySummary(uid: "test/9PZ9vww/Bpf5vJxtJhpz80=", level: 21)
+        assert(idSummary.shortUID == "test/9PZ…hpz80=")
+
         print(
             "PASS: address validation, SRV preservation, IPv6, predecessor channel ordering, Unicode snapshot decoding, audio devices & PTT shortcut preferences"
         )
