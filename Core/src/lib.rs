@@ -216,7 +216,7 @@ async fn handle_offline_command(
             )
             .await
             {
-                emit(json!({"type":"error", "message":format!("{e:#}")}));
+                emit(json!({"type":"error", "message":friendly_session_error(&e)}));
             }
             emit(json!({"type":"disconnected"}));
         }
@@ -624,6 +624,53 @@ async fn session(
     Ok(())
 }
 
+fn friendly_session_error(error: &anyhow::Error) -> String {
+    friendly_error_text(&format!("{error:#}"))
+}
+
+fn friendly_error_text(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("no route to host") || lower.contains("hostunreachable") {
+        return "无法连接服务器：网络不可达，请检查代理或系统“本地网络”权限".into();
+    }
+    if lower.contains("network is unreachable") || lower.contains("networkunreachable") {
+        return "无法连接服务器：网络不可用".into();
+    }
+    if lower.contains("connection refused") || lower.contains("connectionrefused") {
+        return "无法连接服务器：目标端口拒绝连接".into();
+    }
+    if lower.contains("permission denied") || lower.contains("permissiondenied") {
+        return "无法连接服务器：网络访问被系统拒绝".into();
+    }
+    if lower.contains("failed to resolve")
+        || lower.contains("resolveaddress")
+        || lower.contains("no records found")
+        || lower.contains("failed to lookup")
+    {
+        return "无法解析服务器地址".into();
+    }
+    if lower.contains("invalid server password") || lower.contains("invalidserverpassword") {
+        return "服务器密码不正确".into();
+    }
+    if lower.contains("nickname is already in use") || lower.contains("nicknameinuse") {
+        return "昵称已被占用".into();
+    }
+    if lower.contains("maxclients") || lower.contains("max clients") {
+        return "服务器人数已满".into();
+    }
+    if lower.contains("banned") {
+        return "无法加入：已被该服务器封禁".into();
+    }
+    if lower.contains("timed out")
+        || lower.contains("timedout")
+        || lower.contains("initservertimeout")
+        || lower.contains("timeout while waiting")
+    {
+        return "连接超时，请检查地址与端口".into();
+    }
+    raw.to_owned()
+}
+
 fn publish_snapshot(con: &Connection, audio: &audio::Audio) {
     emit(json!({"type":"talkPermission","allowed":con.can_send_audio()}));
     if let Ok(s) = con.get_state() {
@@ -720,5 +767,20 @@ mod tests {
         assert_eq!(sync.pending_update(true, false), None);
         sync.reset();
         assert_eq!(sync.pending_update(true, false), Some((false, false)));
+    }
+    #[test]
+    fn friendly_error_maps_common_network_and_ts3_failures() {
+        assert!(friendly_error_text(
+            r#"Failed to connect to server at "x": [Connect(TsProto(Network(Os { code: 65, kind: HostUnreachable, message: "No route to host" })))]"#
+        )
+        .contains("本地网络"));
+        assert!(
+            friendly_error_text("Failed to resolve address: no records found").contains("解析")
+        );
+        assert!(
+            friendly_error_text("Server refused connection: invalid server password")
+                .contains("密码")
+        );
+        assert_eq!(friendly_error_text("连接超时"), "连接超时");
     }
 }

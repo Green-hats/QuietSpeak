@@ -853,18 +853,15 @@ struct ChatPane: View {
                     .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 0.75)
             )
             .padding(.horizontal, 22)
-            .padding(.bottom, 6)
-            HStack {
-                Text(draft.utf8.count > 1024 ? "消息超过 1024 字节，请缩短后发送" : "")
-                Spacer()
-                Text("Return 发送")
+            .padding(.bottom, draft.utf8.count > 1024 ? 6 : 10)
+            if draft.utf8.count > 1024 {
+                Text("消息超过 1024 字节")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 26)
+                    .padding(.bottom, 6)
             }
-            .font(.caption2)
-            .foregroundStyle(
-                draft.utf8.count > 1024 ? Color.orange : Color.secondary.opacity(0.65)
-            )
-            .padding(.horizontal, 26)
-            .padding(.bottom, 4)
         }
     }
 
