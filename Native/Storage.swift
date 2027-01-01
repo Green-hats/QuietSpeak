@@ -220,6 +220,8 @@ enum AppPreferences {
     static let pttShortcutKey = "settings.pttShortcut"
     static let globalPTTKey = "settings.globalPushToTalk"
     static let memberVolumesKey = "settings.memberVolumes"
+    static let vadThresholdKey = "settings.vadThreshold"
+    static let soundCuesKey = "settings.soundCues"
 
     static func clampVolume(_ value: Double) -> Double {
         guard value.isFinite else { return 1.0 }
@@ -229,6 +231,11 @@ enum AppPreferences {
     static func clampMemberVolume(_ value: Double) -> Double {
         guard value.isFinite else { return 1.0 }
         return min(max(value, 0.0), 2.0)
+    }
+
+    static func clampVadThreshold(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.35 }
+        return min(max(value, 0.05), 0.95)
     }
 }
 struct ChatMessage: Identifiable {

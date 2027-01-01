@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "project_version": "0.2.0",
+  "project_version": "0.3.0",
   "scope": "Locked macOS dependency packages including build and development dependencies",
   "packages": [
     {

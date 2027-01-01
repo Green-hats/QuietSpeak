@@ -96,6 +96,7 @@ struct SettingsSheet: View {
                     .pickerStyle(.segmented)
                     .onChange(of: client.talkMode) {
                         client.persistTalkMode()
+                        client.setInputMonitoring(client.talkMode == .voiceActivity)
                     }
 
                     if client.talkMode == .pushToTalk {
@@ -138,7 +139,26 @@ struct SettingsSheet: View {
                                 .tint(.primary)
                             }
                         }
+                    } else if client.talkMode == .voiceActivity {
+                        VadThresholdControl(
+                            level: client.inputLevel,
+                            active: client.inputLevelActive,
+                            threshold: Binding(
+                                get: { client.vadThreshold },
+                                set: { client.setVadThreshold($0) }
+                            ),
+                            hasMicPermission: client.hasMicrophonePermission,
+                            onAuthorizeMic: { client.authorizeMicrophoneForMeter() }
+                        )
                     }
+
+                    Toggle(
+                        "提示音",
+                        isOn: Binding(
+                            get: { client.soundCuesEnabled },
+                            set: { client.setSoundCuesEnabled($0) }
+                        )
+                    )
                 }
 
                 Section {
@@ -262,9 +282,12 @@ struct SettingsSheet: View {
         .onAppear {
             client.refreshAudioDevices()
             client.refreshInputMonitoringPermission()
+            client.refreshMicrophonePermission()
+            client.setInputMonitoring(client.talkMode == .voiceActivity)
         }
         .onDisappear {
             client.recordingShortcut = false
+            client.setInputMonitoring(false)
         }
     }
 
@@ -366,5 +389,81 @@ private struct ShortcutRecorderButton: View {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
+    }
+}
+
+private struct VadThresholdControl: View {
+    let level: Double
+    let active: Bool
+    @Binding var threshold: Double
+    let hasMicPermission: Bool
+    let onAuthorizeMic: () -> Void
+    @State private var dragging = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("触发阈值")
+                Spacer()
+                if !hasMicPermission {
+                    Button("授权麦克风", action: onAuthorizeMic)
+                        .controlSize(.small)
+                        .tint(.primary)
+                }
+                Text("\(Int((threshold * 100).rounded()))%")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            GeometryReader { proxy in
+                let width = max(proxy.size.width, 1)
+                let clampedLevel = min(max(level, 0), 1)
+                let clampedThreshold = min(max(threshold, 0.05), 0.95)
+                let thumbX = width * clampedThreshold
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.09))
+                        .frame(height: 8)
+
+                    Capsule()
+                        .fill(active ? Palette.speaking : Color.primary.opacity(0.32))
+                        .frame(
+                            width: max(width * clampedLevel, clampedLevel > 0.005 ? 6 : 0),
+                            height: 8
+                        )
+                        .animation(.linear(duration: 0.06), value: clampedLevel)
+                        .animation(.easeOut(duration: 0.12), value: active)
+
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 6, height: 18)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5)
+                        )
+                        .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
+                        .scaleEffect(dragging ? 1.08 : 1.0)
+                        .position(x: thumbX, y: proxy.size.height / 2)
+                        .animation(.snappy(duration: 0.12), value: dragging)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            dragging = true
+                            let ratio = Double(value.location.x / width)
+                            threshold = AppPreferences.clampVadThreshold(ratio)
+                        }
+                        .onEnded { _ in
+                            dragging = false
+                        }
+                )
+            }
+            .frame(height: 22)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("触发阈值 \(Int((threshold * 100).rounded()))%")
     }
 }

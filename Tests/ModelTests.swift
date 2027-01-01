@@ -67,6 +67,9 @@ import Foundation
         assert(AppPreferences.clampMemberVolume(-1.0) == 0.0)
         assert(AppPreferences.clampMemberVolume(2.5) == 2.0)
         assert(AppPreferences.clampMemberVolume(.infinity) == 1.0)
+        assert(AppPreferences.clampVadThreshold(0.0) == 0.05)
+        assert(AppPreferences.clampVadThreshold(1.2) == 0.95)
+        assert(AppPreferences.clampVadThreshold(.nan) == 0.35)
 
         print(
             "PASS: address validation, SRV preservation, IPv6, predecessor channel ordering, Unicode snapshot decoding, audio devices & PTT shortcut preferences"

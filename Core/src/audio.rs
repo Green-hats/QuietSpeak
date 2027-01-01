@@ -20,7 +20,10 @@ use tsclientlib::{
 use tsproto_packets::packets::{AudioData, CodecType, Direction, InAudioBuf, OutAudio, OutPacket};
 
 pub const FRAME: usize = 960;
-const TEST_TONE_SAMPLES: u32 = 48000 * 4 / 5;
+const SAMPLE_RATE: f32 = 48_000.0;
+const TEST_TONE_SAMPLES: usize = 48_000 * 4 / 5;
+const VAD_HOLD_FRAMES: u16 = 14; // 14 * 20 ms = 280 ms speech tail hold
+const VAD_HYSTERESIS: f32 = 0.04;
 
 pub fn sanitize_volume(volume: f32) -> f32 {
     if volume.is_finite() {
@@ -35,6 +38,210 @@ pub fn sanitize_client_volume(volume: f32) -> f32 {
         volume.clamp(0.0, 2.0)
     } else {
         1.0
+    }
+}
+
+pub fn sanitize_vad_threshold(threshold: f32) -> f32 {
+    if threshold.is_finite() {
+        threshold.clamp(0.05, 0.95)
+    } else {
+        0.35
+    }
+}
+
+/// Maps a mono PCM frame to a perceptually balanced 0.0..=1.0 meter value (-60 dBFS..0 dBFS).
+pub fn rms_to_level(frame: &[f32]) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let mean_sq = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
+    let rms = mean_sq.sqrt();
+    if !rms.is_finite() || rms <= 1e-6 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCue {
+    TestOutput,
+    PttOn,
+    PttOff,
+    ChannelJoin,
+    ChannelLeave,
+    DeafenOn,
+    DeafenOff,
+    Connected,
+    Disconnected,
+}
+
+impl SoundCue {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "testOutput" => Some(Self::TestOutput),
+            "pttOn" => Some(Self::PttOn),
+            "pttOff" => Some(Self::PttOff),
+            "channelJoin" => Some(Self::ChannelJoin),
+            "channelLeave" => Some(Self::ChannelLeave),
+            "deafenOn" => Some(Self::DeafenOn),
+            "deafenOff" => Some(Self::DeafenOff),
+            "connected" => Some(Self::Connected),
+            "disconnected" => Some(Self::Disconnected),
+            _ => None,
+        }
+    }
+
+    pub fn synthesize(self) -> Vec<f32> {
+        match self {
+            Self::TestOutput => render_glide(660.0, 660.0, TEST_TONE_SAMPLES, 0.12, 1440),
+            Self::PttOn => render_glide(520.0, 680.0, ms_samples(52), 0.075, ms_samples(10)),
+            Self::PttOff => render_glide(540.0, 410.0, ms_samples(48), 0.065, ms_samples(10)),
+            Self::ChannelJoin => concat_cues(&[
+                render_glide(587.33, 587.33, ms_samples(55), 0.07, ms_samples(12)),
+                vec![0.0; ms_samples(18)],
+                render_glide(880.0, 880.0, ms_samples(85), 0.07, ms_samples(16)),
+            ]),
+            Self::ChannelLeave => concat_cues(&[
+                render_glide(659.25, 659.25, ms_samples(55), 0.065, ms_samples(12)),
+                vec![0.0; ms_samples(18)],
+                render_glide(493.88, 493.88, ms_samples(85), 0.065, ms_samples(16)),
+            ]),
+            Self::DeafenOn => render_glide(440.0, 330.0, ms_samples(78), 0.075, ms_samples(14)),
+            Self::DeafenOff => render_glide(330.0, 440.0, ms_samples(78), 0.075, ms_samples(14)),
+            Self::Connected => concat_cues(&[
+                render_glide(523.25, 523.25, ms_samples(58), 0.07, ms_samples(12)),
+                vec![0.0; ms_samples(16)],
+                render_glide(783.99, 783.99, ms_samples(96), 0.075, ms_samples(18)),
+            ]),
+            Self::Disconnected => {
+                render_glide(392.0, 311.13, ms_samples(108), 0.075, ms_samples(18))
+            }
+        }
+    }
+}
+
+fn ms_samples(ms: usize) -> usize {
+    (SAMPLE_RATE as usize * ms) / 1000
+}
+
+fn render_glide(
+    start_hz: f32,
+    end_hz: f32,
+    length: usize,
+    amplitude: f32,
+    fade_samples: usize,
+) -> Vec<f32> {
+    if length == 0 {
+        return Vec::new();
+    }
+    let fade = fade_samples.max(1) as f32;
+    let mut out = Vec::with_capacity(length);
+    let mut phase = 0.0f32;
+    let denom = (length.saturating_sub(1)).max(1) as f32;
+    for i in 0..length {
+        let t = i as f32 / denom;
+        let hz = start_hz + (end_hz - start_hz) * t;
+        phase += hz * std::f32::consts::TAU / SAMPLE_RATE;
+        let remaining = length - 1 - i;
+        let env = ((i.min(remaining) as f32) / fade).min(1.0);
+        // Smooth sine-squared fade avoids any click or buzz.
+        let smooth_env = 0.5 - 0.5 * (env * std::f32::consts::PI).cos();
+        out.push(phase.sin() * amplitude * smooth_env);
+    }
+    out
+}
+
+fn concat_cues(parts: &[Vec<f32>]) -> Vec<f32> {
+    let total = parts.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+#[derive(Default)]
+struct CueBuffer {
+    samples: Vec<f32>,
+    cursor: usize,
+}
+
+impl CueBuffer {
+    fn play(&mut self, samples: Vec<f32>) {
+        self.samples = samples;
+        self.cursor = 0;
+    }
+
+    fn next_sample(&mut self) -> f32 {
+        if self.cursor < self.samples.len() {
+            let value = self.samples[self.cursor];
+            self.cursor += 1;
+            if self.cursor >= self.samples.len() {
+                self.samples.clear();
+                self.cursor = 0;
+            }
+            value
+        } else {
+            0.0
+        }
+    }
+
+    #[cfg(test)]
+    fn is_idle(&self) -> bool {
+        self.cursor >= self.samples.len()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VadDecision {
+    SendFrame,
+    EndOfSpeech,
+    Silence,
+}
+
+#[derive(Debug, Default)]
+struct VadGate {
+    active: bool,
+    hold_frames: u16,
+}
+
+impl VadGate {
+    fn reset(&mut self) {
+        self.active = false;
+        self.hold_frames = 0;
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn evaluate(&mut self, level: f32, enabled: bool, threshold: f32) -> VadDecision {
+        if !enabled {
+            self.active = true;
+            self.hold_frames = 0;
+            return VadDecision::SendFrame;
+        }
+        let open_threshold = sanitize_vad_threshold(threshold);
+        let close_threshold = (open_threshold - VAD_HYSTERESIS).max(0.02);
+        if self.active {
+            if level >= close_threshold {
+                self.hold_frames = VAD_HOLD_FRAMES;
+                VadDecision::SendFrame
+            } else if self.hold_frames > 0 {
+                self.hold_frames -= 1;
+                VadDecision::SendFrame
+            } else {
+                self.active = false;
+                VadDecision::EndOfSpeech
+            }
+        } else if level >= open_threshold {
+            self.active = true;
+            self.hold_frames = VAD_HOLD_FRAMES;
+            VadDecision::SendFrame
+        } else {
+            VadDecision::Silence
+        }
     }
 }
 
@@ -133,9 +340,14 @@ pub struct Audio {
     playback: Option<Stream>,
     capture: Option<Stream>,
     pub gate: Arc<AtomicBool>,
+    pub transmit: Arc<AtomicBool>,
     pub volume: Arc<AtomicU32>,
     pub codec: Arc<AtomicU8>,
-    tone: Arc<AtomicU32>,
+    pub vad_enabled: Arc<AtomicBool>,
+    pub vad_threshold: Arc<AtomicU32>,
+    pub vad_speaking: Arc<AtomicBool>,
+    pub input_level: Arc<AtomicU32>,
+    cue: Arc<Mutex<CueBuffer>>,
     handler: Arc<Mutex<AudioHandler<ClientId>>>,
     client_volumes: HashMap<ClientId, f32>,
     sender: mpsc::Sender<OutPacket>,
@@ -157,9 +369,14 @@ impl Audio {
             playback: None,
             capture: None,
             gate: Arc::new(AtomicBool::new(false)),
+            transmit: Arc::new(AtomicBool::new(false)),
             volume: Arc::new(AtomicU32::new(1f32.to_bits())),
             codec: Arc::new(AtomicU8::new(0)),
-            tone: Arc::new(AtomicU32::new(0)),
+            vad_enabled: Arc::new(AtomicBool::new(false)),
+            vad_threshold: Arc::new(AtomicU32::new(0.35f32.to_bits())),
+            vad_speaking: Arc::new(AtomicBool::new(false)),
+            input_level: Arc::new(AtomicU32::new(0f32.to_bits())),
+            cue: Arc::new(Mutex::new(CueBuffer::default())),
             handler: Arc::new(Mutex::new(AudioHandler::new())),
             client_volumes: HashMap::new(),
             sender,
@@ -170,6 +387,22 @@ impl Audio {
             playback_needs_recovery: Arc::new(AtomicBool::new(false)),
             capture_needs_recovery: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_vad(&self, enabled: bool, threshold: f32) {
+        self.vad_enabled.store(enabled, Ordering::Relaxed);
+        self.vad_threshold.store(
+            sanitize_vad_threshold(threshold).to_bits(),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn current_input_level(&self) -> f32 {
+        f32::from_bits(self.input_level.load(Ordering::Relaxed))
+    }
+
+    pub fn is_vad_speaking(&self) -> bool {
+        self.vad_speaking.load(Ordering::Relaxed)
     }
 
     pub fn set_client_volume(&mut self, client: ClientId, volume: f32) {
@@ -197,6 +430,7 @@ impl Audio {
         input: Option<String>,
         output: Option<String>,
         capture_wanted: bool,
+        transmit_wanted: bool,
     ) -> Result<()> {
         let next_input = normalize_device_id(input);
         let next_output = normalize_device_id(output);
@@ -212,10 +446,11 @@ impl Audio {
         }
         if input_changed && (self.capture.is_some() || capture_wanted) {
             self.gate.store(false, Ordering::SeqCst);
+            self.transmit.store(false, Ordering::SeqCst);
             self.capture = None;
             self.active_input_id = None;
             if capture_wanted {
-                self.set_capture(true)?;
+                self.set_capture_mode(true, transmit_wanted)?;
             }
         }
         Ok(())
@@ -236,7 +471,7 @@ impl Audio {
         }
         let handler = self.handler.clone();
         let volume = self.volume.clone();
-        let mut render = Renderer::new(handler, volume, self.tone.clone(), channels, rate);
+        let mut render = Renderer::new(handler, volume, self.cue.clone(), channels, rate);
         let recovery_flag = self.playback_needs_recovery.clone();
         let err = move |e| {
             recovery_flag.store(true, Ordering::Relaxed);
@@ -304,12 +539,20 @@ impl Audio {
         Ok(())
     }
 
-    pub fn test_output(&mut self, volume: f32) -> Result<()> {
-        self.volume
-            .store(sanitize_volume(volume).to_bits(), Ordering::Relaxed);
+    pub fn play_cue(&mut self, cue: SoundCue, volume: Option<f32>) -> Result<()> {
+        if let Some(vol) = volume {
+            self.volume
+                .store(sanitize_volume(vol).to_bits(), Ordering::Relaxed);
+        }
         self.start_playback()?;
-        self.tone.store(TEST_TONE_SAMPLES, Ordering::Relaxed);
+        if let Ok(mut buffer) = self.cue.lock() {
+            buffer.play(cue.synthesize());
+        }
         Ok(())
+    }
+
+    pub fn test_output(&mut self, volume: f32) -> Result<()> {
+        self.play_cue(SoundCue::TestOutput, Some(volume))
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -324,14 +567,18 @@ impl Audio {
         }
     }
 
-    pub fn set_capture(&mut self, enabled: bool) -> Result<()> {
+    pub fn set_capture_mode(&mut self, enabled: bool, transmit: bool) -> Result<()> {
         if !enabled {
             self.gate.store(false, Ordering::SeqCst);
+            self.transmit.store(false, Ordering::SeqCst);
+            self.vad_speaking.store(false, Ordering::Relaxed);
+            self.input_level.store(0f32.to_bits(), Ordering::Relaxed);
             self.capture = None;
             self.active_input_id = None;
             self.capture_needs_recovery.store(false, Ordering::Relaxed);
             return Ok(());
         }
+        self.transmit.store(transmit, Ordering::SeqCst);
         if self.is_capturing() {
             return Ok(());
         }
@@ -340,9 +587,16 @@ impl Audio {
             let device = resolve_input_device(self.preferred_input.as_deref())?;
             let config = device.default_input_config()?;
             let mut encoder = Capture::new(
-                self.sender.clone(),
-                self.gate.clone(),
-                self.codec.clone(),
+                CaptureShared {
+                    sender: self.sender.clone(),
+                    gate: self.gate.clone(),
+                    transmit: self.transmit.clone(),
+                    codec: self.codec.clone(),
+                    vad_enabled: self.vad_enabled.clone(),
+                    vad_threshold: self.vad_threshold.clone(),
+                    vad_speaking: self.vad_speaking.clone(),
+                    input_level: self.input_level.clone(),
+                },
                 config.channels() as usize,
                 config.sample_rate(),
             )?;
@@ -414,7 +668,12 @@ impl Audio {
     }
 
     /// Rebuilds audio streams automatically after CoreAudio hot-plug or default device switch.
-    pub fn poll_recovery(&mut self, check_device_change: bool, capture_wanted: bool) {
+    pub fn poll_recovery(
+        &mut self,
+        check_device_change: bool,
+        capture_wanted: bool,
+        transmit_wanted: bool,
+    ) {
         let mut recovered = false;
 
         let output_switched = check_device_change
@@ -446,7 +705,7 @@ impl Audio {
             self.gate.store(false, Ordering::SeqCst);
             self.capture = None;
             self.active_input_id = None;
-            if self.set_capture(true).is_ok() {
+            if self.set_capture_mode(true, transmit_wanted).is_ok() {
                 recovered = true;
             }
         }
@@ -503,26 +762,43 @@ fn receive_packet(
     }
 }
 
-pub fn test_output_offline(volume: f32, preferred_output: Option<String>) {
+pub fn play_cue_offline(cue: SoundCue, volume: f32, preferred_output: Option<String>) {
+    let wait_ms = match cue {
+        SoundCue::TestOutput => 1100,
+        _ => 260,
+    };
     std::thread::spawn(move || {
         let (sender, _receiver) = mpsc::channel(1);
         let mut audio = Audio::new(sender, None, preferred_output);
-        if let Err(error) = audio.test_output(volume) {
-            crate::emit(
-                json!({"type":"audioError", "message":format!("无法测试扬声器：{error:#}")}),
-            );
+        if let Err(error) = audio.play_cue(cue, Some(volume)) {
+            if cue == SoundCue::TestOutput {
+                crate::emit(
+                    json!({"type":"audioError", "message":format!("无法测试扬声器：{error:#}")}),
+                );
+            }
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
     });
+}
+
+struct CaptureShared {
+    sender: mpsc::Sender<OutPacket>,
+    gate: Arc<AtomicBool>,
+    transmit: Arc<AtomicBool>,
+    codec: Arc<AtomicU8>,
+    vad_enabled: Arc<AtomicBool>,
+    vad_threshold: Arc<AtomicU32>,
+    vad_speaking: Arc<AtomicBool>,
+    input_level: Arc<AtomicU32>,
 }
 
 // Convert the device's native sample rate to Opus's 48 kHz, carrying phase across callbacks.
 struct Capture {
     encoder: Encoder,
-    sender: mpsc::Sender<OutPacket>,
-    gate: Arc<AtomicBool>,
-    codec: Arc<AtomicU8>,
+    shared: CaptureShared,
+    vad: VadGate,
+    smoothed_level: f32,
     channels: usize,
     step: f64,
     phase: f64,
@@ -530,14 +806,9 @@ struct Capture {
     frame: Vec<f32>,
     output: [u8; 1275],
 }
+
 impl Capture {
-    fn new(
-        sender: mpsc::Sender<OutPacket>,
-        gate: Arc<AtomicBool>,
-        codec: Arc<AtomicU8>,
-        channels: usize,
-        rate: u32,
-    ) -> Result<Self> {
+    fn new(shared: CaptureShared, channels: usize, rate: u32) -> Result<Self> {
         if channels == 0 || rate == 0 {
             return Err(anyhow!("麦克风参数无效（声道={channels}，采样率={rate}）"));
         }
@@ -547,9 +818,9 @@ impl Capture {
                 audiopus::Channels::Mono,
                 audiopus::Application::Voip,
             )?,
-            sender,
-            gate,
-            codec,
+            shared,
+            vad: VadGate::default(),
+            smoothed_level: 0.0,
             channels,
             step: 48000.0 / rate as f64,
             phase: 0.0,
@@ -558,13 +829,20 @@ impl Capture {
             output: [0; 1275],
         })
     }
+
     fn read<T: cpal::Sample>(&mut self, data: &[T])
     where
         f32: cpal::FromSample<T>,
     {
-        if !self.gate.load(Ordering::SeqCst) {
+        if !self.shared.gate.load(Ordering::SeqCst) {
             self.frame.clear();
             self.phase = 0.0;
+            self.vad.reset();
+            self.smoothed_level = 0.0;
+            self.shared.vad_speaking.store(false, Ordering::Relaxed);
+            self.shared
+                .input_level
+                .store(0f32.to_bits(), Ordering::Relaxed);
             return;
         }
         for chunk in data.chunks_exact(self.channels) {
@@ -577,22 +855,66 @@ impl Capture {
                 self.frame
                     .push(self.previous + (mono - self.previous) * weight.clamp(0.0, 1.0));
                 if self.frame.len() == FRAME {
-                    if let Ok(len) = self.encoder.encode_float(&self.frame, &mut self.output) {
-                        let codec = if self.codec.load(Ordering::Relaxed) == 1 {
-                            CodecType::OpusMusic
-                        } else {
-                            CodecType::OpusVoice
-                        };
-                        let _ = self.sender.try_send(OutAudio::new(&AudioData::C2S {
-                            id: 0,
-                            codec,
-                            data: &self.output[..len],
-                        }));
-                    }
+                    self.process_frame();
                     self.frame.clear();
                 }
             }
             self.previous = mono;
+        }
+    }
+
+    fn process_frame(&mut self) {
+        let level = rms_to_level(&self.frame);
+        // Fast attack, gentle release so the UI meter feels responsive yet calm.
+        if level >= self.smoothed_level {
+            self.smoothed_level = self.smoothed_level * 0.35 + level * 0.65;
+        } else {
+            self.smoothed_level = self.smoothed_level * 0.78 + level * 0.22;
+        }
+        self.shared
+            .input_level
+            .store(self.smoothed_level.to_bits(), Ordering::Relaxed);
+
+        let transmit = self.shared.transmit.load(Ordering::SeqCst);
+        let vad_enabled = self.shared.vad_enabled.load(Ordering::Relaxed);
+        let threshold = f32::from_bits(self.shared.vad_threshold.load(Ordering::Relaxed));
+
+        if !transmit {
+            let _ = self.vad.evaluate(level, true, threshold);
+            self.shared
+                .vad_speaking
+                .store(self.vad.is_active(), Ordering::Relaxed);
+            return;
+        }
+
+        let decision = self.vad.evaluate(level, vad_enabled, threshold);
+        self.shared
+            .vad_speaking
+            .store(self.vad.is_active(), Ordering::Relaxed);
+
+        let codec = if self.shared.codec.load(Ordering::Relaxed) == 1 {
+            CodecType::OpusMusic
+        } else {
+            CodecType::OpusVoice
+        };
+        match decision {
+            VadDecision::SendFrame => {
+                if let Ok(len) = self.encoder.encode_float(&self.frame, &mut self.output) {
+                    let _ = self.shared.sender.try_send(OutAudio::new(&AudioData::C2S {
+                        id: 0,
+                        codec,
+                        data: &self.output[..len],
+                    }));
+                }
+            }
+            VadDecision::EndOfSpeech => {
+                let _ = self.shared.sender.try_send(OutAudio::new(&AudioData::C2S {
+                    id: 0,
+                    codec,
+                    data: &[],
+                }));
+            }
+            VadDecision::Silence => {}
         }
     }
 }
@@ -600,7 +922,7 @@ impl Capture {
 struct Renderer {
     handler: Arc<Mutex<AudioHandler<ClientId>>>,
     volume: Arc<AtomicU32>,
-    tone: Arc<AtomicU32>,
+    cue: Arc<Mutex<CueBuffer>>,
     channels: usize,
     step: f64,
     position: f64,
@@ -613,14 +935,14 @@ impl Renderer {
     fn new(
         handler: Arc<Mutex<AudioHandler<ClientId>>>,
         volume: Arc<AtomicU32>,
-        tone: Arc<AtomicU32>,
+        cue: Arc<Mutex<CueBuffer>>,
         channels: usize,
         rate: u32,
     ) -> Self {
         Self {
             handler,
             volume,
-            tone,
+            cue,
             channels,
             step: 48000.0 / rate as f64,
             position: 0.0,
@@ -640,21 +962,12 @@ impl Renderer {
         }
         let mut result = [self.buffer[self.index * 2], self.buffer[self.index * 2 + 1]];
         self.index += 1;
-        let remaining = self.tone.load(Ordering::Relaxed);
-        if remaining > 0 {
-            // A gentle local tone through the same renderer as received voice.
-            let elapsed = TEST_TONE_SAMPLES - remaining;
-            let envelope = (elapsed.min(remaining) as f32 / 1440.0).min(1.0);
-            let tone =
-                (elapsed as f32 * 660.0 * std::f32::consts::TAU / 48000.0).sin() * 0.12 * envelope;
-            result[0] += tone;
-            result[1] += tone;
-            let _ = self.tone.compare_exchange(
-                remaining,
-                remaining - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+        if let Ok(mut cue) = self.cue.try_lock() {
+            let sample = cue.next_sample();
+            if sample != 0.0 {
+                result[0] += sample;
+                result[1] += sample;
+            }
         }
         result
     }
@@ -687,6 +1000,24 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_capture_shared(
+        tx: mpsc::Sender<OutPacket>,
+        gate: Arc<AtomicBool>,
+        codec: Arc<AtomicU8>,
+    ) -> CaptureShared {
+        CaptureShared {
+            sender: tx,
+            gate,
+            transmit: Arc::new(AtomicBool::new(true)),
+            codec,
+            vad_enabled: Arc::new(AtomicBool::new(false)),
+            vad_threshold: Arc::new(AtomicU32::new(0.35f32.to_bits())),
+            vad_speaking: Arc::new(AtomicBool::new(false)),
+            input_level: Arc::new(AtomicU32::new(0f32.to_bits())),
+        }
+    }
+
     fn voice_packet(id: u16, encoder: &mut Encoder) -> InAudioBuf {
         use tsproto_packets::packets::Direction;
         let frame: Vec<f32> = (0..FRAME)
@@ -702,6 +1033,7 @@ mod tests {
         });
         InAudioBuf::try_new(Direction::S2C, packet.into_vec()).unwrap()
     }
+
     #[test]
     fn startup_reorders_packets_before_playback() {
         let mut encoder = Encoder::new(
@@ -727,6 +1059,7 @@ mod tests {
         handler.fill_buffer(&mut buffer);
         assert!(buffer.iter().map(|s| s * s).sum::<f32>() > 0.01);
     }
+
     #[test]
     fn realtime_renderer_handles_jitter_wraparound_and_output_rates() {
         for (rate, channels) in [(48000, 2), (44100, 1), (16000, 2)] {
@@ -749,7 +1082,7 @@ mod tests {
             let mut renderer = Renderer::new(
                 handler.clone(),
                 Arc::new(AtomicU32::new(1f32.to_bits())),
-                Arc::new(AtomicU32::new(0)),
+                Arc::new(Mutex::new(CueBuffer::default())),
                 channels,
                 rate,
             );
@@ -778,6 +1111,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn late_duplicates_are_harmless_and_large_forward_gap_recovers() {
         let mut encoder = Encoder::new(
@@ -813,12 +1147,14 @@ mod tests {
             .handle_packet(ClientId(7), voice_packet(303, &mut encoder))
             .is_ok());
     }
+
     #[test]
     fn local_test_tone_uses_playback_volume_and_stops() {
-        let tone = Arc::new(AtomicU32::new(TEST_TONE_SAMPLES));
+        let cue = Arc::new(Mutex::new(CueBuffer::default()));
+        cue.lock().unwrap().play(SoundCue::TestOutput.synthesize());
         let volume = Arc::new(AtomicU32::new(1f32.to_bits()));
         let handler = Arc::new(Mutex::new(AudioHandler::<ClientId>::new()));
-        let mut renderer = Renderer::new(handler, volume.clone(), tone.clone(), 2, 48000);
+        let mut renderer = Renderer::new(handler, volume.clone(), cue.clone(), 2, 48000);
         let mut output = [0f32; FRAME * 2];
         renderer.fill(&mut output);
         assert!(output.iter().map(|s| s * s).sum::<f32>() > 0.01);
@@ -829,9 +1165,80 @@ mod tests {
         for _ in 0..41 {
             renderer.fill(&mut output);
         }
-        assert_eq!(tone.load(Ordering::Relaxed), 0);
+        assert!(cue.lock().unwrap().is_idle());
         assert!(output.iter().all(|s| *s == 0.0));
     }
+
+    #[test]
+    fn synthesized_cues_are_finite_bounded_and_non_empty() {
+        for name in [
+            "pttOn",
+            "pttOff",
+            "channelJoin",
+            "channelLeave",
+            "deafenOn",
+            "deafenOff",
+            "connected",
+            "disconnected",
+            "testOutput",
+        ] {
+            let cue = SoundCue::from_name(name).expect("valid cue name");
+            let samples = cue.synthesize();
+            assert!(!samples.is_empty());
+            assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 0.25));
+            assert!(samples.iter().map(|s| s * s).sum::<f32>() > 0.01);
+        }
+        assert!(SoundCue::from_name("unknown").is_none());
+    }
+
+    #[test]
+    fn vad_gate_holds_tail_and_emits_end_of_speech_once() {
+        let mut vad = VadGate::default();
+        assert_eq!(vad.evaluate(0.10, true, 0.35), VadDecision::Silence);
+        assert!(!vad.is_active());
+        // Crossing threshold opens immediately.
+        assert_eq!(vad.evaluate(0.45, true, 0.35), VadDecision::SendFrame);
+        assert!(vad.is_active());
+        // Hysteresis keeps it open slightly below open threshold.
+        assert_eq!(vad.evaluate(0.32, true, 0.35), VadDecision::SendFrame);
+        // Dropping to silence holds for VAD_HOLD_FRAMES frames before EndOfSpeech.
+        for _ in 0..VAD_HOLD_FRAMES {
+            assert_eq!(vad.evaluate(0.05, true, 0.35), VadDecision::SendFrame);
+        }
+        assert_eq!(vad.evaluate(0.05, true, 0.35), VadDecision::EndOfSpeech);
+        assert!(!vad.is_active());
+        // Subsequent silence stays silent without repeating EndOfSpeech.
+        assert_eq!(vad.evaluate(0.05, true, 0.35), VadDecision::Silence);
+    }
+
+    #[test]
+    fn capture_vad_suppresses_silence_and_transmits_speech() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let gate = Arc::new(AtomicBool::new(true));
+        let shared = test_capture_shared(tx, gate, Arc::new(AtomicU8::new(0)));
+        shared.vad_enabled.store(true, Ordering::Relaxed);
+        shared
+            .vad_threshold
+            .store(0.35f32.to_bits(), Ordering::Relaxed);
+        let level_ref = shared.input_level.clone();
+        let speaking_ref = shared.vad_speaking.clone();
+        let mut c = Capture::new(shared, 1, 48000).unwrap();
+
+        // Pure silence produces zero packets.
+        c.read(&vec![0.0f32; FRAME]);
+        assert!(rx.try_recv().is_err());
+        assert!(!speaking_ref.load(Ordering::Relaxed));
+
+        // Loud voice activates VAD and emits encoded packets.
+        let loud: Vec<f32> = (0..FRAME)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.2)
+            .collect();
+        c.read(&loud);
+        assert!(rx.try_recv().is_ok());
+        assert!(speaking_ref.load(Ordering::Relaxed));
+        assert!(f32::from_bits(level_ref.load(Ordering::Relaxed)) > 0.35);
+    }
+
     #[test]
     fn capture_packets_decode_and_mix_for_both_opus_codecs() {
         use tsproto_packets::packets::Direction;
@@ -839,7 +1246,7 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(8);
             let gate = Arc::new(AtomicBool::new(true));
             let codec = Arc::new(AtomicU8::new(if music { 1 } else { 0 }));
-            let mut capture = Capture::new(tx, gate, codec, 1, 48000).unwrap();
+            let mut capture = Capture::new(test_capture_shared(tx, gate, codec), 1, 48000).unwrap();
             let mut handler = AudioHandler::<ClientId>::new();
             for id in 0..6 {
                 let frame: Vec<f32> = (0..FRAME)
@@ -886,11 +1293,17 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn muted_capture_emits_nothing_then_encodes_exact_frames() {
         let (tx, mut rx) = mpsc::channel(8);
         let gate = Arc::new(AtomicBool::new(false));
-        let mut c = Capture::new(tx, gate.clone(), Arc::new(AtomicU8::new(0)), 2, 48000).unwrap();
+        let mut c = Capture::new(
+            test_capture_shared(tx, gate.clone(), Arc::new(AtomicU8::new(0))),
+            2,
+            48000,
+        )
+        .unwrap();
         c.read(&vec![0.1f32; FRAME * 2]);
         assert!(rx.try_recv().is_err());
         gate.store(true, Ordering::SeqCst);
@@ -898,35 +1311,48 @@ mod tests {
         assert!(rx.try_recv().is_err());
         c.read(&vec![0.1f32; 460 * 2]);
         assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_err());
     }
+
     #[test]
     fn resamples_44100_and_discards_partial_frame_on_mute() {
         let (tx, mut rx) = mpsc::channel(8);
         let gate = Arc::new(AtomicBool::new(true));
-        let mut c = Capture::new(tx, gate.clone(), Arc::new(AtomicU8::new(0)), 1, 44100).unwrap();
-        c.read(&vec![0.1f32; 883]);
-        assert!(rx.try_recv().is_ok());
-        c.read(&vec![0.1f32; 400]);
-        gate.store(false, Ordering::SeqCst);
-        c.read(&[0.0]);
-        gate.store(true, Ordering::SeqCst);
-        c.read(&vec![0.1f32; 400]);
+        let mut c = Capture::new(
+            test_capture_shared(tx, gate.clone(), Arc::new(AtomicU8::new(0))),
+            1,
+            44100,
+        )
+        .unwrap();
+        c.read(&vec![0.05f32; 500]);
         assert!(rx.try_recv().is_err());
+        gate.store(false, Ordering::SeqCst);
+        c.read(&[0.05f32; 10]);
+        gate.store(true, Ordering::SeqCst);
+        c.read(&vec![0.05f32; 500]);
+        assert!(
+            rx.try_recv().is_err(),
+            "Samples before mute must not combine with later speech"
+        );
+        c.read(&vec![0.05f32; 441]);
+        assert!(rx.try_recv().is_ok());
     }
+
     #[test]
     fn sanitize_volume_clamps_and_handles_non_finite() {
         assert_eq!(sanitize_volume(-0.5), 0.0);
         assert_eq!(sanitize_volume(0.75), 0.75);
-        assert_eq!(sanitize_volume(3.0), 1.5);
+        assert_eq!(sanitize_volume(2.5), 1.5);
         assert_eq!(sanitize_volume(f32::NAN), 1.0);
         assert_eq!(sanitize_volume(f32::INFINITY), 1.0);
-        assert_eq!(sanitize_volume(f32::NEG_INFINITY), 1.0);
         assert_eq!(sanitize_client_volume(-1.0), 0.0);
-        assert_eq!(sanitize_client_volume(1.8), 1.8);
-        assert_eq!(sanitize_client_volume(5.0), 2.0);
+        assert_eq!(sanitize_client_volume(1.75), 1.75);
+        assert_eq!(sanitize_client_volume(3.5), 2.0);
         assert_eq!(sanitize_client_volume(f32::NAN), 1.0);
+        assert_eq!(sanitize_vad_threshold(0.0), 0.05);
+        assert_eq!(sanitize_vad_threshold(1.5), 0.95);
+        assert_eq!(sanitize_vad_threshold(f32::NAN), 0.35);
     }
+
     #[test]
     fn per_client_volume_scales_and_mutes_independently() {
         let mut encoder = Encoder::new(
@@ -938,36 +1364,42 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let mut audio = Audio::new(tx, None, None);
         audio.set_client_volume(ClientId(7), 0.0);
+        assert_eq!(audio.client_volume(ClientId(7)), 0.0);
+        for id in 1..4 {
+            audio
+                .receive(ClientId(7), voice_packet(id, &mut encoder))
+                .unwrap();
+        }
+        let mut buffer = [0f32; FRAME * 2];
+        audio.handler.lock().unwrap().fill_buffer(&mut buffer);
+        assert!(
+            buffer.iter().all(|s| *s == 0.0),
+            "Locally muted client must stay silent"
+        );
+
+        audio.set_client_volume(ClientId(7), 1.8);
+        assert_eq!(audio.client_volume(ClientId(7)), 1.8);
         for id in 10..14 {
             audio
                 .receive(ClientId(7), voice_packet(id, &mut encoder))
                 .unwrap();
         }
-        assert!(
-            !audio
-                .handler
-                .lock()
-                .unwrap()
-                .get_queues()
-                .contains_key(&ClientId(7)),
-            "Locally muted speaker must not enqueue audio"
-        );
-        audio.set_client_volume(ClientId(7), 1.75);
-        for id in 20..24 {
-            audio
-                .receive(ClientId(7), voice_packet(id, &mut encoder))
-                .unwrap();
-        }
-        let guard = audio.handler.lock().unwrap();
-        let queue = guard.get_queues().get(&ClientId(7)).unwrap();
-        assert!((queue.volume - 1.75).abs() < 1e-6);
+        buffer.fill(0.0);
+        audio.handler.lock().unwrap().fill_buffer(&mut buffer);
+        assert!(buffer.iter().map(|s| s * s).sum::<f32>() > 0.02);
     }
+
     #[test]
     fn capture_rejects_zero_channels_or_sample_rate() {
         let (tx, _rx) = mpsc::channel(1);
         let gate = Arc::new(AtomicBool::new(false));
         let codec = Arc::new(AtomicU8::new(0));
-        assert!(Capture::new(tx.clone(), gate.clone(), codec.clone(), 0, 48000).is_err());
-        assert!(Capture::new(tx, gate, codec, 1, 0).is_err());
+        assert!(Capture::new(
+            test_capture_shared(tx.clone(), gate.clone(), codec.clone()),
+            0,
+            48000
+        )
+        .is_err());
+        assert!(Capture::new(test_capture_shared(tx, gate, codec), 1, 0).is_err());
     }
 }

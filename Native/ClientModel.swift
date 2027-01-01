@@ -21,6 +21,7 @@ enum ConnectionStatus {
 }
 enum TalkMode: String, CaseIterable, Identifiable {
     case pushToTalk = "按键说话"
+    case voiceActivity = "自动感应"
     case openMic = "持续说话"
     var id: String { rawValue }
 }
@@ -55,6 +56,12 @@ extension PTTModifier {
     @Published var canSendAudio = false
     @Published var talkMode: TalkMode
     @Published var volume: Double
+    @Published var vadThreshold: Double
+    @Published var vadSpeaking = false
+    @Published var inputLevel: Double = 0
+    @Published var inputLevelActive = false
+    @Published var soundCuesEnabled: Bool
+    @Published var hasMicrophonePermission = false
     @Published var speaking: Set<UInt16> = []
     @Published var showConnection = false
     @Published var showSettings = false
@@ -79,6 +86,8 @@ extension PTTModifier {
     @Published var testingSpeakers = false
     private var previousMemberVolumes: [String: Double] = [:]
     private var syncedClientVolumes: [UInt16: Double] = [:]
+    private var previousChannelMembers: Set<UInt16>?
+    private var inputMonitoringActive = false
     private var speakerTimes: [UInt16: Date] = [:]
     private var timer: Timer?
     private var localEventMonitor: Any?
@@ -115,6 +124,17 @@ extension PTTModifier {
         } else {
             volume = 1.0
         }
+        if defaults.object(forKey: AppPreferences.vadThresholdKey) != nil {
+            vadThreshold = AppPreferences.clampVadThreshold(
+                defaults.double(forKey: AppPreferences.vadThresholdKey))
+        } else {
+            vadThreshold = 0.35
+        }
+        if defaults.object(forKey: AppPreferences.soundCuesKey) != nil {
+            soundCuesEnabled = defaults.bool(forKey: AppPreferences.soundCuesKey)
+        } else {
+            soundCuesEnabled = true
+        }
         selectedInputDeviceID = defaults.string(forKey: AppPreferences.inputDeviceKey) ?? ""
         selectedOutputDeviceID = defaults.string(forKey: AppPreferences.outputDeviceKey) ?? ""
         if let shortcutData = defaults.data(forKey: AppPreferences.pttShortcutKey),
@@ -141,6 +161,7 @@ extension PTTModifier {
         }
         timer?.tolerance = 0.015
 
+        hasMicrophonePermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         hasInputMonitoringPermission = CGPreflightListenEventAccess()
         configureKeyMonitors()
 
@@ -157,7 +178,10 @@ extension PTTModifier {
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.refreshInputMonitoringPermission() }
+            Task { @MainActor in
+                self?.refreshInputMonitoringPermission()
+                self?.refreshMicrophonePermission()
+            }
         }
     }
 
@@ -167,9 +191,13 @@ extension PTTModifier {
     var selected: Channel? { channels.first { $0.id == selectedChannel } }
     var joined: Channel? { channels.first { $0.id == currentChannel } }
     var microphoneRequested: Bool {
-        connected && microphoneEnabled && !deafened && (talkMode == .openMic || holding)
+        connected && microphoneEnabled && !deafened
+            && (talkMode == .openMic || talkMode == .voiceActivity || holding)
     }
-    var transmitting: Bool { microphoneRequested && canSendAudio }
+    var transmitting: Bool {
+        guard microphoneRequested && canSendAudio else { return false }
+        return talkMode != .voiceActivity || vadSpeaking
+    }
     var canChat: Bool { connected && selectedChannel == currentChannel }
     var visibleMessages: [ChatMessage] {
         messages.filter { $0.scope != "channel" || $0.channel == selectedChannel }
@@ -218,11 +246,12 @@ extension PTTModifier {
         saveBookmarks()
     }
 
-    // MARK: - Settings & Devices
+    // MARK: - Settings, VAD & Devices
 
     func persistTalkMode() {
         UserDefaults.standard.set(talkMode.rawValue, forKey: AppPreferences.talkModeKey)
         holding = false
+        if talkMode != .voiceActivity { vadSpeaking = false }
         updateAudio()
     }
 
@@ -231,6 +260,81 @@ extension PTTModifier {
         if volume != clamped { volume = clamped }
         UserDefaults.standard.set(clamped, forKey: AppPreferences.volumeKey)
         updateAudio()
+    }
+
+    func setVadThreshold(_ value: Double) {
+        let clamped = AppPreferences.clampVadThreshold(value)
+        if abs(vadThreshold - clamped) >= 0.001 {
+            vadThreshold = clamped
+        }
+        UserDefaults.standard.set(clamped, forKey: AppPreferences.vadThresholdKey)
+        updateAudio()
+        if inputMonitoringActive {
+            send(["op": "inputMonitor", "enabled": true, "vadThreshold": clamped])
+        }
+    }
+
+    func setSoundCuesEnabled(_ enabled: Bool) {
+        guard soundCuesEnabled != enabled else { return }
+        soundCuesEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: AppPreferences.soundCuesKey)
+        if enabled { playCue("pttOn") }
+    }
+
+    func refreshMicrophonePermission() {
+        let granted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        if hasMicrophonePermission != granted {
+            hasMicrophonePermission = granted
+            if granted && showSettings && talkMode == .voiceActivity {
+                setInputMonitoring(true)
+            }
+        }
+    }
+
+    func authorizeMicrophoneForMeter() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            hasMicrophonePermission = true
+            setInputMonitoring(true)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.hasMicrophonePermission = granted
+                    if granted && self.showSettings && self.talkMode == .voiceActivity {
+                        self.setInputMonitoring(true)
+                    }
+                }
+            }
+        default:
+            if let url = URL(
+                string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            ) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    func setInputMonitoring(_ enabled: Bool) {
+        let shouldEnable =
+            enabled && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        if inputMonitoringActive == shouldEnable {
+            if shouldEnable {
+                send(["op": "inputMonitor", "enabled": true, "vadThreshold": vadThreshold])
+            }
+            return
+        }
+        inputMonitoringActive = shouldEnable
+        if !shouldEnable {
+            inputLevel = 0
+            inputLevelActive = false
+        }
+        send(["op": "inputMonitor", "enabled": shouldEnable, "vadThreshold": vadThreshold])
+    }
+
+    func playCue(_ cue: String) {
+        guard soundCuesEnabled, volume > 0 else { return }
+        send(["op": "playCue", "cue": cue, "volume": volume])
     }
 
     func refreshAudioDevices() {
@@ -465,11 +569,13 @@ extension PTTModifier {
             speaking = []
             speakerTimes = [:]
             syncedClientVolumes = [:]
+            previousChannelMembers = nil
             ownID = 0
             currentChannel = 0
             selectedChannel = nil
             microphoneEnabled = false
             holding = false
+            vadSpeaking = false
             deafened = false
             canSendAudio = false
             audioWarning = nil
@@ -492,6 +598,7 @@ extension PTTModifier {
         permissionRequest = UUID()
         microphoneEnabled = false
         holding = false
+        vadSpeaking = false
         updateAudio()
         send(["op": "disconnect"])
         statusDetail = "正在断开连接…"
@@ -514,6 +621,7 @@ extension PTTModifier {
             permissionRequest = UUID()
             microphoneEnabled = false
             holding = false
+            vadSpeaking = false
             updateAudio()
             return
         }
@@ -522,6 +630,7 @@ extension PTTModifier {
         permissionRequest = request
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
+            hasMicrophonePermission = true
             microphoneEnabled = true
             deafened = false
             updateAudio()
@@ -531,6 +640,7 @@ extension PTTModifier {
                     guard let self, self.permissionRequest == request, self.connected else {
                         return
                     }
+                    self.hasMicrophonePermission = granted
                     if granted {
                         self.microphoneEnabled = true
                         self.deafened = false
@@ -546,7 +656,11 @@ extension PTTModifier {
     func toggleDeafen() {
         deafened.toggle()
         holding = false
+        if deafened { vadSpeaking = false }
         updateAudio()
+        if connected {
+            playCue(deafened ? "deafenOn" : "deafenOff")
+        }
     }
     func testSpeakers() {
         guard !testingSpeakers else { return }
@@ -567,14 +681,21 @@ extension PTTModifier {
         let activeAppOK = !requireActiveApp || NSApp.isActive
         let next = value && microphoneEnabled && !deafened && connected && activeAppOK
         if holding != next {
+            let wasHolding = holding
             holding = next
             updateAudio()
+            if next {
+                playCue("pttOn")
+            } else if wasHolding && connected && microphoneEnabled && !deafened {
+                playCue("pttOff")
+            }
         }
     }
     func updateAudio() {
         let payload: [String: Any] = [
             "op": "audio", "microphone": microphoneRequested, "deafened": deafened,
-            "volume": volume,
+            "volume": volume, "vadEnabled": talkMode == .voiceActivity,
+            "vadThreshold": vadThreshold,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: .sortedKeys),
             let string = String(data: data, encoding: .utf8), string != lastAudio
@@ -583,8 +704,10 @@ extension PTTModifier {
         string.withCString { coreCommand($0) }
     }
     func shutdown() {
+        setInputMonitoring(false)
         microphoneEnabled = false
         holding = false
+        vadSpeaking = false
         updateAudio()
         send(["op": "disconnect"])
         if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
@@ -630,28 +753,38 @@ extension PTTModifier {
             status = .connected
             statusDetail = "连接成功"
             syncedClientVolumes = [:]
+            previousChannelMembers = nil
             updateAudio()
             syncMemberVolumes()
+            if inputMonitoringActive {
+                send(["op": "inputMonitor", "enabled": true, "vadThreshold": vadThreshold])
+            }
+            playCue("connected")
         case "reconnecting":
             status = .reconnecting
             statusDetail = "连接中断，正在尝试重连…"
             microphoneEnabled = false
             holding = false
+            vadSpeaking = false
             canSendAudio = false
             lastAudio = nil
             syncedClientVolumes = [:]
+            previousChannelMembers = nil
             members = []
             channels = []
             speaking = []
             speakerTimes = [:]
+            playCue("disconnected")
         case "disconnected":
             status = .offline
             statusDetail = "已断开连接"
             microphoneEnabled = false
             holding = false
+            vadSpeaking = false
             canSendAudio = false
             activeBookmark = nil
             syncedClientVolumes = [:]
+            previousChannelMembers = nil
             members = []
             channels = []
             currentChannel = 0
@@ -663,6 +796,17 @@ extension PTTModifier {
                 let s = try? JSONDecoder().decode(Snapshot.self, from: data)
             else { return }
             let changed = currentChannel != s.currentChannel
+            let nextChannelMembers = Set(
+                s.clients.filter { $0.channel == s.currentChannel && $0.id != s.own }.map(\.id))
+            if !changed, let previous = previousChannelMembers {
+                if !nextChannelMembers.subtracting(previous).isEmpty {
+                    playCue("channelJoin")
+                } else if !previous.subtracting(nextChannelMembers).isEmpty {
+                    playCue("channelLeave")
+                }
+            }
+            previousChannelMembers = nextChannelMembers
+
             if serverName != s.server { serverName = s.server }
             if ownID != s.own { ownID = s.own }
             if changed { currentChannel = s.currentChannel }
@@ -672,6 +816,7 @@ extension PTTModifier {
             if changed {
                 // Moving channels resets a held key and active capture.
                 holding = false
+                vadSpeaking = false
                 if microphoneEnabled {
                     microphoneEnabled = false
                     updateAudio()
@@ -705,6 +850,16 @@ extension PTTModifier {
         case "talkPermission":
             let allowed = event["allowed"] as? Bool ?? false
             if canSendAudio != allowed { canSendAudio = allowed }
+        case "vadState":
+            let active = event["active"] as? Bool ?? false
+            if vadSpeaking != active { vadSpeaking = active }
+        case "inputLevel":
+            let level = min(max((event["level"] as? NSNumber)?.doubleValue ?? 0, 0), 1)
+            let active = event["active"] as? Bool ?? false
+            if abs(inputLevel - level) >= 0.004 || (level == 0 && inputLevel != 0) {
+                inputLevel = level
+            }
+            if inputLevelActive != active { inputLevelActive = active }
         case "speaking":
             if let id = (event["client"] as? NSNumber)?.uint16Value { speakerTimes[id] = Date() }
         case "status":
@@ -716,12 +871,13 @@ extension PTTModifier {
             if event["capture"] as? Bool == true {
                 microphoneEnabled = false
                 holding = false
+                vadSpeaking = false
                 updateAudio()
             }
         case "audioRecovered":
             if audioWarning != nil { audioWarning = nil }
         case "audioDevice":
-            let deviceName = event["name"] as? String ?? "系统默认输出设备"
+            let deviceName = event["name"] as? String ?? "系统默认"
             if outputDevice != deviceName { outputDevice = deviceName }
         case "audioDevices":
             guard let data = try? JSONSerialization.data(withJSONObject: event),

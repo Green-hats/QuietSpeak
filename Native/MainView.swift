@@ -171,41 +171,40 @@ private struct ChannelListView: View {
     var body: some View {
         let rows = flatChannels
         let counts = memberCounts
-        List(selection: $client.selectedChannel) {
+        VStack(spacing: 0) {
             if client.connected {
-                Section {
-                    ForEach(rows, id: \.channel.id) { row in
-                        channelRow(
-                            row.channel, depth: row.depth, count: counts[row.channel.id] ?? 0
-                        )
-                        .tag(row.channel.id)
-                    }
-                } header: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(client.serverName)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Text("\(client.channels.count) 个频道 · \(client.members.count) 位成员")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    .textCase(nil)
-                    .padding(.bottom, 4)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(client.serverName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("\(client.channels.count) 个频道 · \(client.members.count) 位成员")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-            } else {
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+                .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+                    .padding(.horizontal, 14)
+            }
+
+            List(selection: $client.selectedChannel) {
                 ForEach(rows, id: \.channel.id) { row in
                     channelRow(row.channel, depth: row.depth, count: counts[row.channel.id] ?? 0)
                         .tag(row.channel.id)
                 }
             }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .hideTopScrollEdge()
         }
-        .listStyle(.inset)
-        .scrollContentBackground(.hidden)
         .background(Color(nsColor: .underPageBackgroundColor).opacity(0.65))
-        .hideTopScrollEdge()
         .navigationTitle(client.connected ? "频道" : "")
         .overlay {
             if client.channels.isEmpty {
@@ -553,15 +552,32 @@ private struct VoiceDockView: View {
                         .morphingGlassID("voiceActionPill", in: voiceGlassNamespace)
                         .help("按住说话 (\(client.pttShortcut.displayName))")
                     } else {
+                        let statusIcon: String =
+                            if client.transmitting {
+                                "waveform"
+                            } else if client.talkMode == .voiceActivity
+                                && client.microphoneRequested
+                            {
+                                "mic.fill"
+                            } else {
+                                "mic.slash"
+                            }
+                        let statusText: String =
+                            if !client.microphoneRequested {
+                                "麦克风已关闭"
+                            } else if !client.canSendAudio {
+                                "等待话语权限"
+                            } else if client.transmitting {
+                                "正在说话"
+                            } else {
+                                "自动感应"
+                            }
                         HStack(spacing: 6) {
-                            Image(systemName: client.transmitting ? "waveform" : "mic.slash")
+                            Image(systemName: statusIcon)
                                 .symbolEffect(
                                     .variableColor.iterative, isActive: client.transmitting)
-                            Text(
-                                client.microphoneRequested
-                                    ? (client.canSendAudio ? "正在说话" : "等待话语权限") : "麦克风已关闭"
-                            )
-                            .lineLimit(1)
+                            Text(statusText)
+                                .lineLimit(1)
                         }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(client.transmitting ? Palette.speaking : Color.secondary)

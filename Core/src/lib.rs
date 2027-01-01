@@ -2,6 +2,7 @@ mod audio;
 mod chat;
 
 use anyhow::{anyhow, Context, Result};
+use audio::SoundCue;
 use chat::{ChatDelivery, PendingChat};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -26,9 +27,10 @@ static COMMANDS: OnceLock<mpsc::UnboundedSender<Command>> = OnceLock::new();
 pub(crate) fn emit(event: Value) {
     let queue = EVENTS.get_or_init(|| Mutex::new(VecDeque::new()));
     if let Ok(mut q) = queue.lock() {
-        // A blocked UI must not cause unbounded growth. Coalesce superseded snapshots.
-        if event["type"] == "snapshot" {
-            q.retain(|e| e["type"] != "snapshot");
+        // A blocked UI must not cause unbounded growth. Coalesce superseded snapshots & levels.
+        let kind = event["type"].as_str();
+        if kind == Some("snapshot") || kind == Some("inputLevel") {
+            q.retain(|e| e["type"].as_str() != kind);
         }
         if q.len() >= 512 {
             q.pop_front();
@@ -61,10 +63,24 @@ enum Command {
         deafened: bool,
         #[serde(default = "one")]
         volume: f32,
+        #[serde(default, rename = "vadEnabled")]
+        vad_enabled: bool,
+        #[serde(default = "default_vad_threshold", rename = "vadThreshold")]
+        vad_threshold: f32,
     },
     TestOutput {
         #[serde(default = "one")]
         volume: f32,
+    },
+    PlayCue {
+        cue: String,
+        #[serde(default = "one")]
+        volume: f32,
+    },
+    InputMonitor {
+        enabled: bool,
+        #[serde(default = "default_vad_threshold", rename = "vadThreshold")]
+        vad_threshold: f32,
     },
     ListDevices,
     AudioDevices {
@@ -78,6 +94,9 @@ enum Command {
 }
 fn one() -> f32 {
     1.0
+}
+fn default_vad_threshold() -> f32 {
+    0.35
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -120,41 +139,48 @@ pub extern "C" fn qs_initialize() {
                 runtime.block_on(async {
                     let mut preferred_input: Option<String> = None;
                     let mut preferred_output: Option<String> = None;
-                    while let Some(command) = rx.recv().await {
-                        match command {
-                            Command::Connect {
-                                address,
-                                nickname,
-                                password,
-                                identity,
-                            } => {
-                                if let Err(e) = session(
-                                    address,
-                                    nickname,
-                                    password,
-                                    identity,
-                                    &mut preferred_input,
-                                    &mut preferred_output,
-                                    &mut rx,
-                                )
-                                .await
-                                {
-                                    emit(json!({"type":"error", "message":format!("{e:#}")}));
+                    let mut offline_monitor: Option<audio::Audio> = None;
+                    let mut monitor_tick = tokio::time::interval(Duration::from_millis(60));
+                    monitor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                    loop {
+                        if let Some(monitor) = offline_monitor.as_mut() {
+                            tokio::select! {
+                                cmd = rx.recv() => {
+                                    let Some(command) = cmd else { break; };
+                                    if handle_offline_command(
+                                        command,
+                                        &mut preferred_input,
+                                        &mut preferred_output,
+                                        &mut offline_monitor,
+                                        &mut rx,
+                                    ).await {
+                                        break;
+                                    }
                                 }
-                                emit(json!({"type":"disconnected"}));
+                                _ = monitor_tick.tick() => {
+                                    emit(json!({
+                                        "type": "inputLevel",
+                                        "level": monitor.current_input_level(),
+                                        "active": monitor.is_vad_speaking()
+                                    }));
+                                }
                             }
-                            Command::TestOutput { volume } => {
-                                audio::test_output_offline(volume, preferred_output.clone());
+                        } else {
+                            let Some(command) = rx.recv().await else {
+                                break;
+                            };
+                            if handle_offline_command(
+                                command,
+                                &mut preferred_input,
+                                &mut preferred_output,
+                                &mut offline_monitor,
+                                &mut rx,
+                            )
+                            .await
+                            {
+                                break;
                             }
-                            Command::ListDevices => {
-                                emit(audio::list_devices());
-                            }
-                            Command::AudioDevices { input, output } => {
-                                preferred_input = input.filter(|s| !s.trim().is_empty());
-                                preferred_output = output.filter(|s| !s.trim().is_empty());
-                                emit(audio::list_devices());
-                            }
-                            _ => {}
                         }
                     }
                 });
@@ -162,6 +188,86 @@ pub extern "C" fn qs_initialize() {
             .expect("Cannot create protocol thread");
         tx
     });
+}
+
+async fn handle_offline_command(
+    command: Command,
+    preferred_input: &mut Option<String>,
+    preferred_output: &mut Option<String>,
+    offline_monitor: &mut Option<audio::Audio>,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+) -> bool {
+    match command {
+        Command::Connect {
+            address,
+            nickname,
+            password,
+            identity,
+        } => {
+            *offline_monitor = None;
+            if let Err(e) = session(
+                address,
+                nickname,
+                password,
+                identity,
+                preferred_input,
+                preferred_output,
+                rx,
+            )
+            .await
+            {
+                emit(json!({"type":"error", "message":format!("{e:#}")}));
+            }
+            emit(json!({"type":"disconnected"}));
+        }
+        Command::TestOutput { volume } => {
+            audio::play_cue_offline(SoundCue::TestOutput, volume, preferred_output.clone());
+        }
+        Command::PlayCue { cue, volume } => {
+            if let Some(kind) = SoundCue::from_name(&cue) {
+                audio::play_cue_offline(kind, volume, preferred_output.clone());
+            }
+        }
+        Command::InputMonitor {
+            enabled,
+            vad_threshold,
+        } => {
+            if enabled {
+                if let Some(monitor) = offline_monitor.as_mut() {
+                    monitor.set_vad(true, vad_threshold);
+                } else {
+                    let (tx, _rx) = mpsc::channel(1);
+                    let mut monitor =
+                        audio::Audio::new(tx, preferred_input.clone(), preferred_output.clone());
+                    monitor.set_vad(true, vad_threshold);
+                    if monitor.set_capture_mode(true, false).is_ok() {
+                        *offline_monitor = Some(monitor);
+                    }
+                }
+            } else {
+                *offline_monitor = None;
+                emit(json!({"type": "inputLevel", "level": 0.0, "active": false}));
+            }
+        }
+        Command::ListDevices => {
+            emit(audio::list_devices());
+        }
+        Command::AudioDevices { input, output } => {
+            *preferred_input = input.filter(|s| !s.trim().is_empty());
+            *preferred_output = output.filter(|s| !s.trim().is_empty());
+            if let Some(monitor) = offline_monitor.as_mut() {
+                let _ = monitor.set_devices(
+                    preferred_input.clone(),
+                    preferred_output.clone(),
+                    true,
+                    false,
+                );
+            }
+            emit(audio::list_devices());
+        }
+        _ => {}
+    }
+    false
 }
 
 /// The caller owns the UTF-8 C string and keeps it alive for this call only.
@@ -245,12 +351,19 @@ async fn session(
     let mut connecting_since = Instant::now();
     let mut requested_mic = false;
     let mut deafened = false;
+    let mut vad_enabled = false;
+    let mut monitor_enabled = false;
+    let mut last_vad_speaking = false;
     let mut mute_sync = MuteSync::default();
     let mut chat_delivery = ChatDelivery::default();
     let mut speakers: HashMap<ClientId, Instant> = HashMap::new();
     let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
+    let mut meter_tick = tokio::time::interval(Duration::from_millis(60));
+    meter_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick_count: u64 = 0;
+
     loop {
+        let need_meter_tick = monitor_enabled || (requested_mic && vad_enabled);
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break; };
@@ -262,15 +375,39 @@ async fn session(
                             emit(json!({"type":"audioError","message":format!("无法测试扬声器：{e:#}")}));
                         }
                     },
+                    Command::PlayCue{cue, volume} => {
+                        if let Some(kind) = SoundCue::from_name(&cue) {
+                            let _ = audio.play_cue(kind, Some(volume));
+                        }
+                    },
+                    Command::InputMonitor{enabled, vad_threshold} => {
+                        monitor_enabled = enabled;
+                        audio.set_vad(vad_enabled, vad_threshold);
+                        let capture_wanted = requested_mic || monitor_enabled;
+                        if capture_wanted {
+                            if let Err(e) = audio.set_capture_mode(true, requested_mic) {
+                                monitor_enabled = false;
+                                if requested_mic {
+                                    requested_mic = false;
+                                    emit(json!({"type":"audioError","capture":true,"message":format!("无法开启麦克风：{e:#}")}));
+                                }
+                            }
+                        } else {
+                            let _ = audio.set_capture_mode(false, false);
+                            emit(json!({"type":"inputLevel","level":0.0,"active":false}));
+                        }
+                    },
                     Command::ListDevices => {
                         emit(audio::list_devices());
                     },
                     Command::AudioDevices{input, output} => {
                         *preferred_input = input.filter(|s| !s.trim().is_empty());
                         *preferred_output = output.filter(|s| !s.trim().is_empty());
+                        let capture_wanted = requested_mic || monitor_enabled;
                         if let Err(e) = audio.set_devices(
                             preferred_input.clone(),
                             preferred_output.clone(),
+                            capture_wanted,
                             requested_mic,
                         ) {
                             emit(json!({"type":"audioError","message":format!("切换音频设备失败：{e:#}")}));
@@ -303,8 +440,10 @@ async fn session(
                         })();
                         if let Err(e) = result { emit(json!({"type":"error","message":e.to_string()})); }
                     },
-                    Command::Audio{microphone, deafened:new_deaf, volume} => {
+                    Command::Audio{microphone, deafened:new_deaf, volume, vad_enabled: new_vad, vad_threshold} => {
                         audio.volume.store(audio::sanitize_volume(volume).to_bits(),Ordering::Relaxed);
+                        vad_enabled = new_vad;
+                        audio.set_vad(vad_enabled, vad_threshold);
                         let was_mic = requested_mic;
                         let was_deaf = deafened;
                         deafened = new_deaf;
@@ -318,11 +457,14 @@ async fn session(
                             requested_mic = false;
                             emit(json!({"type":"audioError","capture":true,"message":"当前频道使用旧版编码，第一版仅支持 Opus 语音频道"}));
                         }
-                        // Only touch capture when transmission state changes so volume adjustments
-                        // never interrupt active voice or flood the server with client updates.
+                        let capture_wanted = requested_mic || monitor_enabled;
                         if was_mic && !requested_mic {
-                            let _ = audio.set_capture(false);
+                            let _ = audio.set_capture_mode(capture_wanted, false);
                             while audio_rx.try_recv().is_ok() {}
+                            if last_vad_speaking {
+                                last_vad_speaking = false;
+                                emit(json!({"type":"vadState","active":false}));
+                            }
                             if connected && con.can_send_audio() {
                                 let eos = OutAudio::new(&AudioData::C2S {
                                     id: 0,
@@ -331,15 +473,15 @@ async fn session(
                                 });
                                 let _ = con.send_audio(eos);
                             }
-                        } else if requested_mic && !audio.is_capturing() {
-                            if let Err(e) = audio.set_capture(true) {
+                        } else if requested_mic {
+                            if let Err(e) = audio.set_capture_mode(true, true) {
                                 requested_mic = false;
-                                let _ = audio.set_capture(false);
+                                let _ = audio.set_capture_mode(monitor_enabled, false);
                                 while audio_rx.try_recv().is_ok() {}
                                 emit(json!({"type":"audioError","capture":true,"message":format!("无法开启麦克风：{e:#}")}));
                             }
-                        } else if !requested_mic && audio.is_capturing() {
-                            let _ = audio.set_capture(false);
+                        } else if !capture_wanted && audio.is_capturing() {
+                            let _ = audio.set_capture_mode(false, false);
                             while audio_rx.try_recv().is_ok() {}
                         }
                         if connected {
@@ -411,9 +553,13 @@ async fn session(
                         subscribing = false;
                         connecting_since = Instant::now();
                         requested_mic = false;
+                        if last_vad_speaking {
+                            last_vad_speaking = false;
+                            emit(json!({"type":"vadState","active":false}));
+                        }
                         mute_sync.reset();
                         speakers.clear();
-                        audio.set_capture(false)?;
+                        audio.set_capture_mode(monitor_enabled, false)?;
                         while audio_rx.try_recv().is_ok() {}
                         audio.reset();
                         chat_delivery.clear();
@@ -430,17 +576,35 @@ async fn session(
                     _ => {},
                 }
             },
+            _ = meter_tick.tick(), if need_meter_tick => {
+                let vad_now = requested_mic && vad_enabled && audio.is_vad_speaking();
+                if vad_now != last_vad_speaking {
+                    last_vad_speaking = vad_now;
+                    emit(json!({"type":"vadState","active":vad_now}));
+                }
+                if monitor_enabled {
+                    emit(json!({
+                        "type":"inputLevel",
+                        "level":audio.current_input_level(),
+                        "active":audio.is_vad_speaking()
+                    }));
+                }
+            },
             _ = heartbeat.tick() => {
                 tick_count = tick_count.wrapping_add(1);
                 if !connected && connecting_since.elapsed()>Duration::from_secs(30) {return Err(anyhow!("连接超时，请检查地址、UDP 端口和服务器状态"));}
                 if connected {
-                    audio.poll_recovery(tick_count.is_multiple_of(4), requested_mic);
+                    audio.poll_recovery(
+                        tick_count.is_multiple_of(4),
+                        requested_mic || monitor_enabled,
+                        requested_mic,
+                    );
                 }
             },
         }
     }
     let was_mic = requested_mic;
-    audio.set_capture(false)?;
+    audio.set_capture_mode(false, false)?;
     while audio_rx.try_recv().is_ok() {}
     if was_mic && connected && con.can_send_audio() {
         let eos = OutAudio::new(&AudioData::C2S {
@@ -517,6 +681,18 @@ mod tests {
             r#"{"op":"audio","microphone":false,"deafened":true}"#
         )
         .is_ok());
+        assert!(serde_json::from_str::<Command>(
+            r#"{"op":"audio","microphone":true,"deafened":false,"vadEnabled":true,"vadThreshold":0.4}"#
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<Command>(
+            r#"{"op":"inputMonitor","enabled":true,"vadThreshold":0.35}"#
+        )
+        .is_ok());
+        assert!(
+            serde_json::from_str::<Command>(r#"{"op":"playCue","cue":"pttOn","volume":0.9}"#)
+                .is_ok()
+        );
         assert!(serde_json::from_str::<Command>(r#"{"op":"listDevices"}"#).is_ok());
         assert!(serde_json::from_str::<Command>(
             r#"{"op":"audioDevices","input":"coreaudio:mic-1","output":null}"#
