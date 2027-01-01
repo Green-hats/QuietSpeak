@@ -1,17 +1,14 @@
-# QuietSpeak 0.4.0
+# QuietSpeak 0.4.1
 
 轻语，原生 macOS TeamSpeak 3 客户端。
 
-- 私信发送与戳一下（Poke）：通过成员胶囊或右键菜单即可发送私信或戳一下对方；收到私信支持一键回复，收到 Poke 时自动响起提示音并弹出轻量浮条。
-- 后台系统通知与菜单栏状态增强：后台收到私信、Poke 或断线时推送原生 macOS 通知；菜单栏图标直观反映开麦、说话与耳机静音状态，并支持直接在菜单栏切换说话方式。
-- `ts3server://` 链接接管：点击任意 TS3 邀请链接即可唤起轻语并自动填充连接信息与目标频道。
-- 身份导入 / 导出：设置页支持查看当前身份 UID 与等级，兼容导入/导出官方 TeamSpeak 3 `.ini` 身份文件，无缝迁移服务器权限组。
+- 麦克风 AI 降噪（RNNoise）：纯软件 48 kHz 实时神经网络降噪，有效过滤键盘声、风扇声与环境底噪，完全不改动系统输出采样率或影响游戏音质，并在设置页提供“麦克风降噪”开关。
 
 ## 下载与安装
 
-- `QuietSpeak-0.4.0-macOS-arm64.dmg`：Apple Silicon（M 系列芯片）。
-- `QuietSpeak-0.4.0-macOS-x86_64.dmg`：Intel Mac。
-- `QuietSpeak-0.4.0-source.zip`：完整源码与第三方许可证。
+- `QuietSpeak-0.4.1-macOS-arm64.dmg`：Apple Silicon（M 系列芯片）。
+- `QuietSpeak-0.4.1-macOS-x86_64.dmg`：Intel Mac。
+- `QuietSpeak-0.4.1-source.zip`：完整源码与第三方许可证。
 - `SHA256SUMS.txt`：以上文件的 SHA-256 校验值。
 
 需要 macOS 14+。打开 DMG，将 `QuietSpeak.app` 拖入“应用程序”，弹出磁盘映像后从“应用程序”打开。运行无需 Rust 或 Homebrew；首次开启麦克风需要授予系统权限，开启全局按键说话需授予“输入监控”权限。

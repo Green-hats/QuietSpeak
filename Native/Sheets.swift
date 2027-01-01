@@ -172,6 +172,14 @@ struct SettingsSheet: View {
                     }
 
                     Toggle(
+                        "麦克风降噪",
+                        isOn: Binding(
+                            get: { client.noiseSuppressionEnabled },
+                            set: { client.setNoiseSuppressionEnabled($0) }
+                        )
+                    )
+
+                    Toggle(
                         "提示音",
                         isOn: Binding(
                             get: { client.soundCuesEnabled },

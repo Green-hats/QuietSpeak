@@ -75,6 +75,8 @@ enum Command {
         vad_enabled: bool,
         #[serde(default = "default_vad_threshold", rename = "vadThreshold")]
         vad_threshold: f32,
+        #[serde(default, rename = "noiseSuppression")]
+        noise_suppression: bool,
     },
     TestOutput {
         #[serde(default = "one")]
@@ -89,6 +91,8 @@ enum Command {
         enabled: bool,
         #[serde(default = "default_vad_threshold", rename = "vadThreshold")]
         vad_threshold: f32,
+        #[serde(default, rename = "noiseSuppression")]
+        noise_suppression: bool,
     },
     ListDevices,
     AudioDevices {
@@ -239,15 +243,18 @@ async fn handle_offline_command(
         Command::InputMonitor {
             enabled,
             vad_threshold,
+            noise_suppression,
         } => {
             if enabled {
                 if let Some(monitor) = offline_monitor.as_mut() {
                     monitor.set_vad(true, vad_threshold);
+                    monitor.set_noise_suppression(noise_suppression);
                 } else {
                     let (tx, _rx) = mpsc::channel(1);
                     let mut monitor =
                         audio::Audio::new(tx, preferred_input.clone(), preferred_output.clone());
                     monitor.set_vad(true, vad_threshold);
+                    monitor.set_noise_suppression(noise_suppression);
                     if monitor.set_capture_mode(true, false).is_ok() {
                         *offline_monitor = Some(monitor);
                     }
@@ -506,9 +513,10 @@ async fn session(
                             let _ = audio.play_cue(kind, Some(volume));
                         }
                     },
-                    Command::InputMonitor{enabled, vad_threshold} => {
+                    Command::InputMonitor{enabled, vad_threshold, noise_suppression} => {
                         monitor_enabled = enabled;
                         audio.set_vad(vad_enabled, vad_threshold);
+                        audio.set_noise_suppression(noise_suppression);
                         let capture_wanted = requested_mic || monitor_enabled;
                         if capture_wanted {
                             if let Err(e) = audio.set_capture_mode(true, requested_mic) {
@@ -609,10 +617,11 @@ async fn session(
                         })();
                         if let Err(e) = result { emit(json!({"type":"error","message":e.to_string()})); }
                     },
-                    Command::Audio{microphone, deafened:new_deaf, volume, vad_enabled: new_vad, vad_threshold} => {
+                    Command::Audio{microphone, deafened:new_deaf, volume, vad_enabled: new_vad, vad_threshold, noise_suppression} => {
                         audio.volume.store(audio::sanitize_volume(volume).to_bits(),Ordering::Relaxed);
                         vad_enabled = new_vad;
                         audio.set_vad(vad_enabled, vad_threshold);
+                        audio.set_noise_suppression(noise_suppression);
                         let was_mic = requested_mic;
                         let was_deaf = deafened;
                         deafened = new_deaf;
@@ -898,11 +907,11 @@ mod tests {
         )
         .is_ok());
         assert!(serde_json::from_str::<Command>(
-            r#"{"op":"audio","microphone":true,"deafened":false,"vadEnabled":true,"vadThreshold":0.4}"#
+            r#"{"op":"audio","microphone":true,"deafened":false,"vadEnabled":true,"vadThreshold":0.4,"noiseSuppression":true}"#
         )
         .is_ok());
         assert!(serde_json::from_str::<Command>(
-            r#"{"op":"inputMonitor","enabled":true,"vadThreshold":0.35}"#
+            r#"{"op":"inputMonitor","enabled":true,"vadThreshold":0.35,"noiseSuppression":true}"#
         )
         .is_ok());
         assert!(

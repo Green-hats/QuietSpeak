@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "project_version": "0.4.0",
+  "project_version": "0.4.1",
   "scope": "Locked macOS dependency packages including build and development dependencies",
   "packages": [
     {
@@ -40,10 +40,33 @@
       "upstream_license_urls": []
     },
     {
+      "name": "anymap3",
+      "version": "1.1.0",
+      "license": "BlueOak-1.0.0 OR MIT OR Apache-2.0",
+      "repository": "https://github.com/reivilibre/anymap3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:COPYING"
+      ],
+      "upstream_license_urls": []
+    },
+    {
       "name": "array-const-fn-init",
       "version": "0.1.1",
       "license": "MIT/Apache-2.0",
       "repository": "https://github.com/haraldh/array-const-fn-init",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
+      ],
+      "upstream_license_urls": []
+    },
+    {
+      "name": "array-init",
+      "version": "2.1.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/Manishearth/array-init/",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license_texts": [
         "package:LICENSE-APACHE",
@@ -674,6 +697,18 @@
       "upstream_license_urls": []
     },
     {
+      "name": "easyfft",
+      "version": "0.4.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/WalterSmuts/easyfft",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
+      ],
+      "upstream_license_urls": []
+    },
+    {
       "name": "eax",
       "version": "0.5.0",
       "license": "Apache-2.0 OR MIT",
@@ -910,6 +945,18 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license_texts": [
         "package:LICENSE"
+      ],
+      "upstream_license_urls": []
+    },
+    {
+      "name": "generic_singleton",
+      "version": "0.5.3",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/WalterSmuts/generic_singleton",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
       ],
       "upstream_license_urls": []
     },
@@ -1471,6 +1518,17 @@
       "upstream_license_urls": []
     },
     {
+      "name": "nnnoiseless",
+      "version": "0.5.2",
+      "license": "BSD-3-Clause",
+      "repository": "https://github.com/jneem/nnnoiseless",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:COPYING"
+      ],
+      "upstream_license_urls": []
+    },
+    {
       "name": "nom",
       "version": "7.1.3",
       "license": "MIT",
@@ -1486,6 +1544,18 @@
       "version": "0.4.8",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-num/num-bigint",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
+      ],
+      "upstream_license_urls": []
+    },
+    {
+      "name": "num-complex",
+      "version": "0.4.6",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-num/num-complex",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license_texts": [
         "package:LICENSE-APACHE",
@@ -1825,6 +1895,18 @@
       "upstream_license_urls": []
     },
     {
+      "name": "primal-check",
+      "version": "0.3.4",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/huonw/primal",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
+      ],
+      "upstream_license_urls": []
+    },
+    {
       "name": "primeorder",
       "version": "0.13.6",
       "license": "Apache-2.0 OR MIT",
@@ -1984,6 +2066,17 @@
       "upstream_license_urls": []
     },
     {
+      "name": "realfft",
+      "version": "3.5.1",
+      "license": "MIT",
+      "repository": "https://github.com/HEnquist/realfft",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE"
+      ],
+      "upstream_license_urls": []
+    },
+    {
       "name": "ref-cast",
       "version": "1.0.27",
       "license": "MIT OR Apache-2.0",
@@ -2061,6 +2154,18 @@
       "version": "2.1.5",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/rust-lang/rustc-hash",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
+      ],
+      "upstream_license_urls": []
+    },
+    {
+      "name": "rustfft",
+      "version": "6.4.1",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/ejmahler/RustFFT",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license_texts": [
         "package:LICENSE-APACHE",
@@ -2383,6 +2488,18 @@
       "version": "1.2.1",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/storyyeller/stable_deref_trait",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
+      ],
+      "upstream_license_urls": []
+    },
+    {
+      "name": "strength_reduce",
+      "version": "0.2.4",
+      "license": "MIT OR Apache-2.0",
+      "repository": "http://github.com/ejmahler/strength_reduce",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license_texts": [
         "package:LICENSE-APACHE",
@@ -2792,6 +2909,18 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license_texts": [
         "package:LICENSE"
+      ],
+      "upstream_license_urls": []
+    },
+    {
+      "name": "transpose",
+      "version": "0.2.3",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/ejmahler/transpose",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "license_texts": [
+        "package:LICENSE-APACHE",
+        "package:LICENSE-MIT"
       ],
       "upstream_license_urls": []
     },

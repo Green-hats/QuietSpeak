@@ -8,7 +8,7 @@
 
 连接你的 TeamSpeak 3 服务器，浏览频道、语音交流和发送消息。
 
-[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#快速开始) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.4.0-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
+[![macOS](https://img.shields.io/badge/macOS-14%2B-303030?logo=apple&logoColor=white)](#快速开始) [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white)](Native/) [![Rust](https://img.shields.io/badge/Core-Rust-6E4C38?logo=rust&logoColor=white)](Core/) [![MIT](https://img.shields.io/badge/License-MIT-2E745C)](LICENSE) [![Release](https://img.shields.io/badge/Release-0.4.1-2E745C)](https://github.com/Green-hats/QuietSpeak/releases/latest) [![CI](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Green-hats/QuietSpeak/actions/workflows/ci.yml)
 
 [**简体中文**](README.md) · [English](README.en.md)
 
@@ -30,15 +30,15 @@
 | --- | --- |
 | 原生界面 | SwiftUI / AppKit 三栏、可折叠侧栏、深色外观；新系统使用 Liquid Glass，旧系统使用 Material |
 | 服务器与频道 | TS3 连接、SRV / TSDNS 发现、自动重连、收藏、频道树与密码频道 |
-| 语音交流 | Opus 语音收发、多人混音、按键（全局/自定义键）/ 自动感应（VAD 电平阈值）/ 持续说话、极简提示音、成员独立音量与本地静音、设备热切换与自动恢复 |
+| 语音交流 | Opus 语音收发、多人混音、48 kHz AI 麦克风降噪（RNNoise）、按键（全局/自定义键）/ 自动感应（VAD）/ 持续说话、极简提示音、成员独立音量与本地静音、设备热切换与自动恢复 |
 | 文字消息 | 频道消息与私信收发、戳一下（Poke）提醒及服务器消息 |
 | macOS 集成 | 动态状态菜单栏、后台系统通知、`ts3server://` 链接接管、TS3 `.ini` 身份导入/导出、扬声器测试与钥匙串存储 |
 
-当前版本 **0.4.0**，界面为简体中文。[发行说明与校验文件](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.4.0)。
+当前版本 **0.4.1**，界面为简体中文。[发行说明与校验文件](https://github.com/Green-hats/QuietSpeak/releases/tag/v0.4.1)。
 
 ## 快速开始
 
-下载安装包：[Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.4.0/QuietSpeak-0.4.0-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.4.0/QuietSpeak-0.4.0-macOS-x86_64.dmg)。打开 DMG，将 `QuietSpeak.app` 拖入“应用程序”并打开；运行需要 macOS 14+。
+下载安装包：[Apple Silicon](https://github.com/Green-hats/QuietSpeak/releases/download/v0.4.1/QuietSpeak-0.4.1-macOS-arm64.dmg) · [Intel](https://github.com/Green-hats/QuietSpeak/releases/download/v0.4.1/QuietSpeak-0.4.1-macOS-x86_64.dmg)。打开 DMG，将 `QuietSpeak.app` 拖入“应用程序”并打开；运行需要 macOS 14+。
 
 自行构建还需 Xcode Command Line Tools（包含 `swift-format`）、Rust、CMake 和 Python 3.9+。推荐 Xcode 26+ 以包含 Liquid Glass；Rust 1.101.0 由 `rust-toolchain.toml` 固定。
 

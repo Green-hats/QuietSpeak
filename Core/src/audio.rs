@@ -20,6 +20,8 @@ use tsclientlib::{
 use tsproto_packets::packets::{AudioData, CodecType, Direction, InAudioBuf, OutAudio, OutPacket};
 
 pub const FRAME: usize = 960;
+const RNNOISE_FRAME: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+const PCM16_SCALE: f32 = 32_768.0;
 const SAMPLE_RATE: f32 = 48_000.0;
 const TEST_TONE_SAMPLES: usize = 48_000 * 4 / 5;
 const VAD_HOLD_FRAMES: u16 = 14; // 14 * 20 ms = 280 ms speech tail hold
@@ -353,6 +355,7 @@ pub struct Audio {
     pub vad_enabled: Arc<AtomicBool>,
     pub vad_threshold: Arc<AtomicU32>,
     pub vad_speaking: Arc<AtomicBool>,
+    pub noise_suppression: Arc<AtomicBool>,
     pub input_level: Arc<AtomicU32>,
     cue: Arc<Mutex<CueBuffer>>,
     handler: Arc<Mutex<AudioHandler<ClientId>>>,
@@ -382,6 +385,7 @@ impl Audio {
             vad_enabled: Arc::new(AtomicBool::new(false)),
             vad_threshold: Arc::new(AtomicU32::new(0.35f32.to_bits())),
             vad_speaking: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicBool::new(false)),
             input_level: Arc::new(AtomicU32::new(0f32.to_bits())),
             cue: Arc::new(Mutex::new(CueBuffer::default())),
             handler: Arc::new(Mutex::new(AudioHandler::new())),
@@ -402,6 +406,10 @@ impl Audio {
             sanitize_vad_threshold(threshold).to_bits(),
             Ordering::Relaxed,
         );
+    }
+
+    pub fn set_noise_suppression(&self, enabled: bool) {
+        self.noise_suppression.store(enabled, Ordering::Relaxed);
     }
 
     pub fn current_input_level(&self) -> f32 {
@@ -602,6 +610,7 @@ impl Audio {
                     vad_enabled: self.vad_enabled.clone(),
                     vad_threshold: self.vad_threshold.clone(),
                     vad_speaking: self.vad_speaking.clone(),
+                    noise_suppression: self.noise_suppression.clone(),
                     input_level: self.input_level.clone(),
                 },
                 config.channels() as usize,
@@ -797,13 +806,57 @@ struct CaptureShared {
     vad_enabled: Arc<AtomicBool>,
     vad_threshold: Arc<AtomicU32>,
     vad_speaking: Arc<AtomicBool>,
+    noise_suppression: Arc<AtomicBool>,
     input_level: Arc<AtomicU32>,
+}
+
+struct NoiseSuppressor {
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    dirty: bool,
+    in_buf: [f32; RNNOISE_FRAME],
+    out_buf: [f32; RNNOISE_FRAME],
+}
+
+impl NoiseSuppressor {
+    fn new() -> Self {
+        Self {
+            state: nnnoiseless::DenoiseState::new(),
+            dirty: false,
+            in_buf: [0.0; RNNOISE_FRAME],
+            out_buf: [0.0; RNNOISE_FRAME],
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.dirty {
+            self.state = nnnoiseless::DenoiseState::new();
+            self.dirty = false;
+        }
+    }
+
+    fn process_in_place(&mut self, frame: &mut [f32]) {
+        self.dirty = true;
+        for chunk in frame.as_chunks_mut::<RNNOISE_FRAME>().0 {
+            for (dst, src) in self.in_buf.iter_mut().zip(chunk.iter()) {
+                *dst = (*src * PCM16_SCALE).clamp(-32_768.0, 32_767.0);
+            }
+            self.state.process_frame(&mut self.out_buf, &self.in_buf);
+            for (dst, src) in chunk.iter_mut().zip(self.out_buf.iter()) {
+                *dst = if src.is_finite() {
+                    (*src / PCM16_SCALE).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
 }
 
 // Convert the device's native sample rate to Opus's 48 kHz, carrying phase across callbacks.
 struct Capture {
     encoder: Encoder,
     shared: CaptureShared,
+    denoiser: NoiseSuppressor,
     vad: VadGate,
     smoothed_level: f32,
     channels: usize,
@@ -826,6 +879,7 @@ impl Capture {
                 audiopus::Application::Voip,
             )?,
             shared,
+            denoiser: NoiseSuppressor::new(),
             vad: VadGate::default(),
             smoothed_level: 0.0,
             channels,
@@ -844,6 +898,7 @@ impl Capture {
         if !self.shared.gate.load(Ordering::SeqCst) {
             self.frame.clear();
             self.phase = 0.0;
+            self.denoiser.reset();
             self.vad.reset();
             self.smoothed_level = 0.0;
             self.shared.vad_speaking.store(false, Ordering::Relaxed);
@@ -871,6 +926,11 @@ impl Capture {
     }
 
     fn process_frame(&mut self) {
+        if self.shared.noise_suppression.load(Ordering::Relaxed) {
+            self.denoiser.process_in_place(&mut self.frame);
+        } else {
+            self.denoiser.reset();
+        }
         let level = rms_to_level(&self.frame);
         // Fast attack, gentle release so the UI meter feels responsive yet calm.
         if level >= self.smoothed_level {
@@ -1021,6 +1081,7 @@ mod tests {
             vad_enabled: Arc::new(AtomicBool::new(false)),
             vad_threshold: Arc::new(AtomicU32::new(0.35f32.to_bits())),
             vad_speaking: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicBool::new(false)),
             input_level: Arc::new(AtomicU32::new(0f32.to_bits())),
         }
     }
@@ -1409,5 +1470,32 @@ mod tests {
         )
         .is_err());
         assert!(Capture::new(test_capture_shared(tx, gate, codec), 1, 0).is_err());
+    }
+
+    #[test]
+    fn noise_suppressor_attenuates_steady_noise_and_keeps_output_bounded() {
+        let mut suppressor = NoiseSuppressor::new();
+        let mut seed: u32 = 0x1234_5678;
+        let mut next_noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            unit * 0.04
+        };
+        let mut input_energy = 0.0f32;
+        let mut output_energy = 0.0f32;
+        for step in 0..30 {
+            let mut frame: Vec<f32> = (0..FRAME).map(|_| next_noise()).collect();
+            let frame_in_energy: f32 = frame.iter().map(|s| s * s).sum();
+            suppressor.process_in_place(&mut frame);
+            assert!(frame.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            if step >= 15 {
+                input_energy += frame_in_energy;
+                output_energy += frame.iter().map(|s| s * s).sum::<f32>();
+            }
+        }
+        assert!(
+            output_energy < input_energy * 0.4,
+            "RNNoise should significantly attenuate stationary broadband noise (in={input_energy}, out={output_energy})"
+        );
     }
 }

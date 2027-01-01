@@ -117,6 +117,7 @@ private final class NotificationBridge: NSObject, UNUserNotificationCenterDelega
     @Published var volume: Double
     @Published var vadThreshold: Double
     @Published var vadSpeaking = false
+    @Published var noiseSuppressionEnabled: Bool
     @Published var inputLevel: Double = 0
     @Published var inputLevelActive = false
     @Published var soundCuesEnabled: Bool
@@ -196,6 +197,11 @@ private final class NotificationBridge: NSObject, UNUserNotificationCenterDelega
                 defaults.double(forKey: AppPreferences.vadThresholdKey))
         } else {
             vadThreshold = 0.35
+        }
+        if defaults.object(forKey: AppPreferences.noiseSuppressionKey) != nil {
+            noiseSuppressionEnabled = defaults.bool(forKey: AppPreferences.noiseSuppressionKey)
+        } else {
+            noiseSuppressionEnabled = true
         }
         if defaults.object(forKey: AppPreferences.soundCuesKey) != nil {
             soundCuesEnabled = defaults.bool(forKey: AppPreferences.soundCuesKey)
@@ -416,7 +422,23 @@ private final class NotificationBridge: NSObject, UNUserNotificationCenterDelega
         UserDefaults.standard.set(clamped, forKey: AppPreferences.vadThresholdKey)
         updateAudio()
         if inputMonitoringActive {
-            send(["op": "inputMonitor", "enabled": true, "vadThreshold": clamped])
+            send([
+                "op": "inputMonitor", "enabled": true, "vadThreshold": clamped,
+                "noiseSuppression": noiseSuppressionEnabled,
+            ])
+        }
+    }
+
+    func setNoiseSuppressionEnabled(_ enabled: Bool) {
+        guard noiseSuppressionEnabled != enabled else { return }
+        noiseSuppressionEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: AppPreferences.noiseSuppressionKey)
+        updateAudio()
+        if inputMonitoringActive {
+            send([
+                "op": "inputMonitor", "enabled": true, "vadThreshold": vadThreshold,
+                "noiseSuppression": enabled,
+            ])
         }
     }
 
@@ -473,7 +495,10 @@ private final class NotificationBridge: NSObject, UNUserNotificationCenterDelega
             enabled && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         if inputMonitoringActive == shouldEnable {
             if shouldEnable {
-                send(["op": "inputMonitor", "enabled": true, "vadThreshold": vadThreshold])
+                send([
+                    "op": "inputMonitor", "enabled": true, "vadThreshold": vadThreshold,
+                    "noiseSuppression": noiseSuppressionEnabled,
+                ])
             }
             return
         }
@@ -482,7 +507,10 @@ private final class NotificationBridge: NSObject, UNUserNotificationCenterDelega
             inputLevel = 0
             inputLevelActive = false
         }
-        send(["op": "inputMonitor", "enabled": shouldEnable, "vadThreshold": vadThreshold])
+        send([
+            "op": "inputMonitor", "enabled": shouldEnable, "vadThreshold": vadThreshold,
+            "noiseSuppression": noiseSuppressionEnabled,
+        ])
     }
 
     func playCue(_ cue: String) {
@@ -902,7 +930,7 @@ private final class NotificationBridge: NSObject, UNUserNotificationCenterDelega
         let payload: [String: Any] = [
             "op": "audio", "microphone": microphoneRequested, "deafened": deafened,
             "volume": volume, "vadEnabled": talkMode == .voiceActivity,
-            "vadThreshold": vadThreshold,
+            "vadThreshold": vadThreshold, "noiseSuppression": noiseSuppressionEnabled,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: .sortedKeys),
             let string = String(data: data, encoding: .utf8), string != lastAudio
@@ -968,7 +996,10 @@ private final class NotificationBridge: NSObject, UNUserNotificationCenterDelega
             updateAudio()
             syncMemberVolumes()
             if inputMonitoringActive {
-                send(["op": "inputMonitor", "enabled": true, "vadThreshold": vadThreshold])
+                send([
+                    "op": "inputMonitor", "enabled": true, "vadThreshold": vadThreshold,
+                    "noiseSuppression": noiseSuppressionEnabled,
+                ])
             }
             playCue("connected")
         case "reconnecting":

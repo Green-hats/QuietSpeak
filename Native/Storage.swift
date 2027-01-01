@@ -221,6 +221,7 @@ enum AppPreferences {
     static let globalPTTKey = "settings.globalPushToTalk"
     static let memberVolumesKey = "settings.memberVolumes"
     static let vadThresholdKey = "settings.vadThreshold"
+    static let noiseSuppressionKey = "settings.noiseSuppression"
     static let soundCuesKey = "settings.soundCues"
     static let notificationsKey = "settings.notifications"
 
